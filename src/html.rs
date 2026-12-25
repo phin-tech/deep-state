@@ -73,6 +73,11 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   .b-neutral { background: var(--orange-bg); color: var(--orange); border: 1px solid #fed7aa; }
   .b-warn { background: var(--amber-bg); color: var(--amber); border: 1px solid #fde68a; }
   .b-eff { background: var(--surface-subtle); color: var(--ink-muted); border: 1px solid var(--border); margin-right: 4px; }
+  .lane-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .lane { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; }
+  .lane h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-muted); display: flex; justify-content: space-between; }
+  .lane-item { font-family: var(--mono); font-size: 11px; padding: 3px 0; border-bottom: 1px dashed var(--border); display: flex; justify-content: space-between; gap: 8px; }
+  .lane-item:last-child { border-bottom: none; }
   .chain { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0 14px; }
   .chain-node { padding: 4px 8px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); font-family: var(--mono); font-size: 12px; }
   .chain-node.leaf { background: var(--crimson-bg); border-color: #fecaca; color: var(--crimson); font-weight: 700; }
@@ -117,6 +122,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
             <th class="right">Score</th>
             <th class="right">Depth</th>
             <th class="right">Tainted</th>
+            <th class="right" title="Callers that become 100% pure if ONLY this leak is hoisted">Freed</th>
             <th>Effects</th>
             <th>Location &amp; Function</th>
             <th>Example Call Chain</th>
@@ -125,6 +131,12 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         <tbody id="leaks-tbody"></tbody>
       </table>
     </div>
+  </section>
+
+  <section class="card" id="boundary-card">
+    <h2>Inferred Architecture Boundaries &amp; Crossings</h2>
+    <div class="lane-grid" id="lane-grid"></div>
+    <div id="crossings-wrap"></div>
   </section>
 </div>
 
@@ -201,7 +213,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     });
     const tbody = document.getElementById("leaks-tbody");
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty">No leaks match the current filter.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty">No leaks match the current filter.</td></tr>`;
       return;
     }
     tbody.innerHTML = rows.map(l => `
@@ -210,6 +222,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         <td class="right num" style="font-weight:700;">${l.score.toFixed(1)}</td>
         <td class="right num">d=${l.depth}</td>
         <td class="right num">${l.tainted_callers}</td>
+        <td class="right num" style="color:${(l.freed_if_hoisted || 0) > 0 ? "var(--green)" : "var(--ink-faint)"};font-weight:${(l.freed_if_hoisted || 0) > 0 ? "700" : "400"};">${l.freed_if_hoisted || 0}</td>
         <td>${(l.effect_kinds || []).map(k => `<span class="badge b-eff">${esc(k)}</span>`).join("")}</td>
         <td class="mono" style="font-size:12px;">${esc(l.file)}:${l.start_line}<div style="color:var(--ink-faint)">${esc(l.function)}</div></td>
         <td class="mono" style="font-size:11px;color:var(--ink-muted);max-width:340px;word-break:break-word;">${esc((l.example_chain || []).join(" → "))}</td>
@@ -227,6 +240,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       ${l.severity === "warning" ? '<span class="badge b-warn">DI WARNING</span>' : `<span class="badge b-${l.role === "core" ? "core" : "neutral"}">${l.role.toUpperCase()}</span>`}
       <span class="badge b-eff">depth=${l.depth}</span>
       <span class="badge b-eff">taints ${l.tainted_callers} pure caller(s)</span>
+      <span class="badge b-eff">frees ${l.freed_if_hoisted || 0} if hoisted</span>
     `;
     const chainHtml = (l.example_chain || []).map((c, idx, arr) =>
       `<span class="chain-node ${idx === arr.length - 1 ? "leaf" : ""}">${esc(c)}</span>${idx < arr.length - 1 ? "<span>→</span>" : ""}`
@@ -268,6 +282,25 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   document.getElementById("search-box").addEventListener("input", e => { query = e.target.value.trim().toLowerCase(); renderTable(); });
   renderFilters();
   renderTable();
+
+  const mods = DATA.modules || [];
+  const lanes = [
+    { key: "shell", title: "Imperative Shell", color: "var(--ink)" },
+    { key: "mixed", title: "Mixed / Crossing", color: "var(--orange)" },
+    { key: "io_adapter", title: "I/O Adapters", color: "var(--amber)" },
+    { key: "pure_core", title: "Pure Core", color: "var(--green)" }
+  ];
+  document.getElementById("lane-grid").innerHTML = lanes.map(lane => {
+    const items = mods.filter(m => m.inferred_role === lane.key);
+    const body = items.slice(0, 12).map(m => `<div class="lane-item"><span title="${esc(m.reason)}" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(m.file)}</span><span class="num" style="color:var(--ink-faint);flex-shrink:0;">${m.pure_functions}/${m.total_functions}</span></div>`).join("") || '<div class="empty">None</div>';
+    const extra = items.length > 12 ? `<div style="font-size:11px;color:var(--ink-faint);margin-top:6px;">+ ${items.length - 12} more</div>` : "";
+    return `<div class="lane"><h3 style="color:${lane.color}"><span>${esc(lane.title)}</span><span class="num">${items.length}</span></h3>${body}${extra}</div>`;
+  }).join("");
+
+  const cross = DATA.crossings || [];
+  document.getElementById("crossings-wrap").innerHTML = cross.length
+    ? `<h3 style="font-size:12px;text-transform:uppercase;letter-spacing:0.04em;color:var(--ink-faint);margin:10px 0 8px;">Top Core/Mixed → Impure Boundary Crossings (${cross.length})</h3><div class="table-scroll"><table><thead><tr><th>Caller (Core/Mixed)</th><th>Callee (Impure)</th><th>Callee Role</th><th>Effects</th></tr></thead><tbody>${cross.slice(0, 20).map(c => `<tr><td class="mono" style="font-size:12px;">${esc(c.from_file)}<div style="color:var(--ink-faint)">${esc(c.from_function)}</div></td><td class="mono" style="font-size:12px;">${esc(c.to_file)}<div style="color:var(--ink-faint)">${esc(c.to_function)}</div></td><td><span class="badge b-eff">${esc(c.to_role)}</span></td><td>${(c.effects || []).map(k => `<span class="badge b-eff">${esc(k)}</span>`).join("")}</td></tr>`).join("")}</tbody></table></div>`
+    : '<div class="empty">No cross-module Core/Mixed → Impure boundary crossings detected.</div>';
 })();
 </script>
 </body>

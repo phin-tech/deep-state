@@ -68,6 +68,51 @@ pub enum LayerRole {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum InferredModuleRole {
+    Shell,
+    PureCore,
+    IoAdapter,
+    Mixed,
+}
+
+impl InferredModuleRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::PureCore => "pure_core",
+            Self::IoAdapter => "io_adapter",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleBoundary {
+    pub file: String,
+    pub language: String,
+    pub configured_role: LayerRole,
+    pub inferred_role: InferredModuleRole,
+    pub total_functions: usize,
+    pub pure_functions: usize,
+    pub direct_impure_functions: usize,
+    pub transitively_tainted_functions: usize,
+    pub inbound_modules: usize,
+    pub outbound_modules: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundaryCrossing {
+    pub from_file: String,
+    pub from_function: String,
+    pub to_file: String,
+    pub to_function: String,
+    pub to_role: InferredModuleRole,
+    pub effects: Vec<EffectKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EffectDirection {
     Read,
     Write,
@@ -117,6 +162,9 @@ pub struct DeepLeak {
     pub severity: LeakSeverity,
     pub depth: usize,
     pub tainted_callers: usize,
+    pub freed_if_hoisted: usize,
+    #[serde(default)]
+    pub freed_modules: Vec<String>,
     pub tainted_sample: Vec<String>,
     pub example_chain: Vec<String>,
     pub effect_kinds: Vec<EffectKind>,
@@ -159,6 +207,11 @@ pub struct ScanSummary {
     pub deep_leaks: usize,
     pub core_violations: usize,
     pub di_warnings: usize,
+    pub inferred_shell_files: usize,
+    pub inferred_core_files: usize,
+    pub inferred_adapter_files: usize,
+    pub inferred_mixed_files: usize,
+    pub boundary_crossings: usize,
     pub effects_by_kind: EffectCounts,
 }
 
@@ -168,4 +221,8 @@ pub struct ScanResult {
     pub meta: ScanMeta,
     pub summary: ScanSummary,
     pub leaks: Vec<DeepLeak>,
+    #[serde(default)]
+    pub modules: Vec<ModuleBoundary>,
+    #[serde(default)]
+    pub crossings: Vec<BoundaryCrossing>,
 }

@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::model::{LayerRole, LeakSeverity, ScanResult};
+use crate::model::{InferredModuleRole, LayerRole, LeakSeverity, ScanResult};
 
 pub const ISSUE_MARKER: &str = "<!-- deep-state-report -->";
 
@@ -36,10 +37,10 @@ pub fn render_table(scan: &ScanResult, top: usize) -> String {
 
     let _ = writeln!(
         out,
-        "{:<10} {:>5}  {:>5}  {:>6}  {:<18}  LOCATION",
-        "KIND", "SCORE", "DEPTH", "TAINT", "EFFECTS"
+        "{:<10} {:>5}  {:>5}  {:>6}  {:>5}  {:<18}  LOCATION",
+        "KIND", "SCORE", "DEPTH", "TAINT", "FREED", "EFFECTS"
     );
-    let _ = writeln!(out, "{}", "-".repeat(92));
+    let _ = writeln!(out, "{}", "-".repeat(98));
 
     for l in shown {
         let role_tag = if l.severity == LeakSeverity::Warning {
@@ -59,16 +60,24 @@ pub fn render_table(scan: &ScanResult, top: usize) -> String {
             .join(",");
         let _ = writeln!(
             out,
-            "{:<10} {:>5.1}  {:>5}  {:>6}  {:<18}  {}:{} ({})",
+            "{:<10} {:>5.1}  {:>5}  {:>6}  {:>5}  {:<18}  {}:{} ({})",
             role_tag,
             l.score,
             l.depth,
             l.tainted_callers,
+            l.freed_if_hoisted,
             truncate(&effs, 18),
             l.file,
             l.start_line,
             l.function
         );
+        if !l.freed_modules.is_empty() {
+            let _ = writeln!(
+                out,
+                "           └─ frees module(s): {}",
+                l.freed_modules.join(", ")
+            );
+        }
         if l.example_chain.len() >= 2 {
             let _ = writeln!(out, "           └─ chain: {}", l.example_chain.join(" -> "));
         }
@@ -129,9 +138,9 @@ pub fn render_markdown(scan: &ScanResult, top: usize) -> String {
 
     let _ = writeln!(
         out,
-        "| Layer | Score | Depth | Tainted | Effects | Function | Example Call Chain |"
+        "| Layer | Score | Depth | Tainted | Freed | Effects | Function | Example Call Chain |"
     );
-    let _ = writeln!(out, "| :--- | ---: | ---: | ---: | :--- | :--- | :--- |");
+    let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | :--- | :--- | :--- |");
     for l in shown {
         let layer = if l.severity == LeakSeverity::Warning {
             "🟡 DI Warn"
@@ -155,9 +164,156 @@ pub fn render_markdown(scan: &ScanResult, top: usize) -> String {
         };
         let _ = writeln!(
             out,
-            "| {} | **{:.1}** | {} | {} | {} | `{}:{}` (`{}`) | {} |",
-            layer, l.score, l.depth, l.tainted_callers, effs, l.file, l.start_line, l.function, chain
+            "| {} | **{:.1}** | {} | {} | {} | {} | `{}:{}` (`{}`) | {} |",
+            layer, l.score, l.depth, l.tainted_callers, l.freed_if_hoisted, effs, l.file, l.start_line, l.function, chain
         );
+    }
+    out
+}
+
+pub fn render_boundaries_table(scan: &ScanResult, top: usize) -> String {
+    let mut out = String::new();
+    let s = &scan.summary;
+    let _ = writeln!(
+        out,
+        "🧭 deep-state inferred boundaries: {}  ({} @ {})",
+        scan.meta.repo, scan.meta.branch, scan.meta.commit
+    );
+    let _ = writeln!(
+        out,
+        "   Shell: {} | Pure Core: {} | I/O Adapters: {} | Mixed (crossing): {} | Cross-Boundary Edges: {}\n",
+        s.inferred_shell_files,
+        s.inferred_core_files,
+        s.inferred_adapter_files,
+        s.inferred_mixed_files,
+        s.boundary_crossings
+    );
+
+    for (title, role) in [
+        ("🟠 MIXED / CROSSING THE LINE", InferredModuleRole::Mixed),
+        ("🔌 I/O ADAPTERS (edge wrappers)", InferredModuleRole::IoAdapter),
+        ("🔵 IMPERATIVE SHELL (entrypoints)", InferredModuleRole::Shell),
+        ("🟢 PURE CORE (sample)", InferredModuleRole::PureCore),
+    ] {
+        let list: Vec<_> = scan
+            .modules
+            .iter()
+            .filter(|m| m.inferred_role == role)
+            .take(15)
+            .collect();
+        if list.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "{title}:");
+        for m in list {
+            let _ = writeln!(
+                out,
+                "   {:<48}  pure:{:>3}/{:<3}  in:{:>2} out:{:>2}  {}",
+                truncate(&m.file, 48),
+                m.pure_functions,
+                m.total_functions,
+                m.inbound_modules,
+                m.outbound_modules,
+                m.reason
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    if !scan.crossings.is_empty() {
+        let _ = writeln!(out, "⚡ TOP BOUNDARY CROSSINGS (Core/Mixed -> Impure Callee):");
+        for c in scan.crossings.iter().take(top) {
+            let effs = c
+                .effects
+                .iter()
+                .map(|k| k.label())
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = writeln!(
+                out,
+                "   {} ({}) -> {} ({}) [{} -> {}]",
+                c.from_file,
+                c.from_function,
+                c.to_file,
+                c.to_function,
+                c.to_role.label(),
+                effs
+            );
+        }
+    }
+    out
+}
+
+pub fn render_boundaries_md(scan: &ScanResult, top: usize) -> String {
+    let mut out = String::new();
+    let s = &scan.summary;
+    let _ = writeln!(out, "# 🧭 Inferred Architecture Boundaries — `{}`\n", scan.meta.repo);
+    let _ = writeln!(
+        out,
+        "> Shell: **{}** · Pure Core: **{}** · I/O Adapters: **{}** · Mixed: **{}** · Crossings: **{}**\n",
+        s.inferred_shell_files,
+        s.inferred_core_files,
+        s.inferred_adapter_files,
+        s.inferred_mixed_files,
+        s.boundary_crossings
+    );
+    if !scan.crossings.is_empty() {
+        let _ = writeln!(out, "## Top Boundary Crossings\n");
+        let _ = writeln!(out, "| Caller (Core/Mixed) | Callee (Impure) | Callee Role | Effects |");
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- |");
+        for c in scan.crossings.iter().take(top) {
+            let effs = c
+                .effects
+                .iter()
+                .map(|k| format!("`{}`", k.label()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(
+                out,
+                "| `{}` (`{}`) | `{}` (`{}`) | `{}` | {} |",
+                c.from_file, c.from_function, c.to_file, c.to_function, c.to_role.label(), effs
+            );
+        }
+    }
+    out
+}
+
+pub fn render_suggested_config(scan: &ScanResult) -> String {
+    let mut shell_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut core_dirs: BTreeSet<String> = BTreeSet::new();
+
+    for m in &scan.modules {
+        let dir = m
+            .file
+            .rsplit_once('/')
+            .map(|(d, _)| format!("{d}/**"))
+            .unwrap_or_else(|| m.file.clone());
+        match m.inferred_role {
+            InferredModuleRole::Shell | InferredModuleRole::IoAdapter => {
+                shell_dirs.insert(dir);
+            }
+            InferredModuleRole::PureCore => {
+                core_dirs.insert(dir);
+            }
+            InferredModuleRole::Mixed => {}
+        }
+    }
+    // Remove directories that appear in both so suggested globs stay unambiguous
+    let both: Vec<String> = shell_dirs.intersection(&core_dirs).cloned().collect();
+    for b in &both {
+        core_dirs.remove(b);
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# Auto-inferred starter .deepstate.yaml for {}", scan.meta.repo);
+    let _ = writeln!(out, "min_depth: {}", scan.meta.min_depth);
+    let _ = writeln!(out, "shell_paths:");
+    for d in shell_dirs.iter().take(20) {
+        let _ = writeln!(out, "  - \"{d}\"");
+    }
+    let _ = writeln!(out, "core_paths:");
+    for d in core_dirs.iter().take(20) {
+        let _ = writeln!(out, "  - \"{d}\"");
     }
     out
 }

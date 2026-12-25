@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::model::{
-    DeepLeak, EffectCounts, EffectDirection, EffectKind, FnNode, LayerRole, LeakSeverity,
-    ScanSummary,
+    BoundaryCrossing, DeepLeak, EffectCounts, EffectDirection, EffectKind, FnNode,
+    InferredModuleRole, LayerRole, LeakSeverity, ModuleBoundary, ScanSummary,
 };
 
 /// Names too generic to link unambiguously across different files.
@@ -17,6 +17,8 @@ const AMBIGUOUS_NAMES: &[&str] = &[
 pub struct GraphAnalysis {
     pub summary: ScanSummary,
     pub leaks: Vec<DeepLeak>,
+    pub modules: Vec<ModuleBoundary>,
+    pub crossings: Vec<BoundaryCrossing>,
 }
 
 pub fn analyze_call_graph(
@@ -171,7 +173,16 @@ pub fn analyze_call_graph(
         }
     }
 
+    // Precompute per-file tainted node counts for exact `freed_modules` detection
+    let mut file_tainted_count: HashMap<&str, usize> = HashMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        if is_tainted[i] {
+            *file_tainted_count.entry(node.file.as_str()).or_insert(0) += 1;
+        }
+    }
+
     // For each direct effect source, compute blast radius (how many otherwise-pure callers it taints)
+    // AND exact counterfactual `freed_if_hoisted` (how many callers become 100% pure if ONLY this leak is hoisted).
     let mut leaks = Vec::new();
     let mut effects_by_kind = EffectCounts::default();
     let mut direct_impure_functions = 0usize;
@@ -220,6 +231,17 @@ pub fn analyze_call_graph(
         if !is_deep_leak && !is_wide_taint {
             continue;
         }
+
+        // Exact counterfactual: how many callers in `visited_callers` become 100% pure if ONLY `idx` is hoisted?
+        let (freed_if_hoisted, freed_modules) = compute_freed_if_hoisted(
+            idx,
+            &visited_callers,
+            nodes,
+            &outgoing,
+            &incoming,
+            &is_tainted,
+            &file_tainted_count,
+        );
 
         // Distinguish hidden ambient effects (Error) from explicitly parameter/instance-injected DI handles (Warning)
         let all_injected = node.direct_effects.iter().all(|e| e.injected);
@@ -310,6 +332,8 @@ pub fn analyze_call_graph(
             severity,
             depth: d,
             tainted_callers,
+            freed_if_hoisted,
+            freed_modules,
             tainted_sample,
             example_chain,
             effect_kinds,
@@ -347,6 +371,32 @@ pub fn analyze_call_graph(
         .filter(|(i, t)| **t && nodes[*i].direct_effects.is_empty())
         .count();
 
+    // Auto-infer module boundary roles from call-graph topology + direct-effect density
+    let (modules, crossings) = infer_module_boundaries(
+        nodes,
+        &outgoing,
+        &incoming,
+        &is_tainted,
+        &is_di_provider,
+    );
+    let inferred_shell_files = modules
+        .iter()
+        .filter(|m| m.inferred_role == InferredModuleRole::Shell)
+        .count();
+    let inferred_core_files = modules
+        .iter()
+        .filter(|m| m.inferred_role == InferredModuleRole::PureCore)
+        .count();
+    let inferred_adapter_files = modules
+        .iter()
+        .filter(|m| m.inferred_role == InferredModuleRole::IoAdapter)
+        .count();
+    let inferred_mixed_files = modules
+        .iter()
+        .filter(|m| m.inferred_role == InferredModuleRole::Mixed)
+        .count();
+    let boundary_crossings = crossings.len();
+
     GraphAnalysis {
         summary: ScanSummary {
             total_files,
@@ -358,10 +408,255 @@ pub fn analyze_call_graph(
             deep_leaks: leaks.len(),
             core_violations,
             di_warnings,
+            inferred_shell_files,
+            inferred_core_files,
+            inferred_adapter_files,
+            inferred_mixed_files,
+            boundary_crossings,
             effects_by_kind,
         },
         leaks,
+        modules,
+        crossings,
     }
+}
+
+/// Exact counterfactual: if we hoist ONLY `idx`'s direct effects, how many callers in
+/// `visited_callers` flip from tainted -> 100% pure, and which entire files become 100% pure?
+fn compute_freed_if_hoisted(
+    idx: usize,
+    visited_callers: &HashSet<usize>,
+    nodes: &[FnNode],
+    outgoing: &[Vec<usize>],
+    incoming: &[Vec<usize>],
+    is_tainted: &[bool],
+    file_tainted_count: &HashMap<&str, usize>,
+) -> (usize, Vec<String>) {
+    // Check if `idx` itself would STILL be tainted via a callee even after removing its own direct effects
+    let idx_still_tainted = outgoing[idx]
+        .iter()
+        .any(|&w| w != idx && !visited_callers.contains(&w) && is_tainted[w]);
+
+    let mut still_tainted: HashSet<usize> = HashSet::new();
+    let mut q = VecDeque::new();
+
+    if idx_still_tainted {
+        still_tainted.insert(idx);
+        q.push_back(idx);
+    }
+
+    for &u in visited_callers {
+        let has_own_effect = !nodes[u].direct_effects.is_empty();
+        let calls_outside_tainted = outgoing[u]
+            .iter()
+            .any(|&w| w != idx && !visited_callers.contains(&w) && is_tainted[w]);
+        if (has_own_effect || calls_outside_tainted) && still_tainted.insert(u) {
+            q.push_back(u);
+        }
+    }
+
+    while let Some(v) = q.pop_front() {
+        for &u in &incoming[v] {
+            if visited_callers.contains(&u) && still_tainted.insert(u) {
+                q.push_back(u);
+            }
+        }
+    }
+
+    let mut freed_count = 0usize;
+    let mut freed_per_file: HashMap<&str, usize> = HashMap::new();
+    if !idx_still_tainted {
+        *freed_per_file.entry(nodes[idx].file.as_str()).or_insert(0) += 1;
+    }
+    for &u in visited_callers {
+        if !still_tainted.contains(&u) {
+            freed_count += 1;
+            *freed_per_file.entry(nodes[u].file.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let mut freed_modules: Vec<String> = freed_per_file
+        .into_iter()
+        .filter(|(file, freed)| {
+            file_tainted_count
+                .get(file)
+                .map(|&tot| tot > 0 && *freed >= tot)
+                .unwrap_or(false)
+        })
+        .map(|(file, _)| file.to_string())
+        .collect();
+    freed_modules.sort();
+    (freed_count, freed_modules)
+}
+
+fn infer_module_boundaries(
+    nodes: &[FnNode],
+    outgoing: &[Vec<usize>],
+    incoming: &[Vec<usize>],
+    is_tainted: &[bool],
+    is_di_provider: &[bool],
+) -> (Vec<ModuleBoundary>, Vec<BoundaryCrossing>) {
+    let mut by_file: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        by_file.entry(node.file.as_str()).or_default().push(i);
+    }
+
+    let mut modules = Vec::with_capacity(by_file.len());
+    let mut role_by_file: HashMap<&str, InferredModuleRole> = HashMap::new();
+
+    for (file, idxs) in &by_file {
+        let total = idxs.len();
+        let pure = idxs.iter().filter(|&&i| !is_tainted[i]).count();
+        let direct_impure = idxs
+            .iter()
+            .filter(|&&i| !nodes[i].direct_effects.is_empty())
+            .count();
+        let transitively_tainted = idxs
+            .iter()
+            .filter(|&&i| is_tainted[i] && nodes[i].direct_effects.is_empty())
+            .count();
+
+        let mut in_mods: HashSet<&str> = HashSet::new();
+        let mut out_mods: HashSet<&str> = HashSet::new();
+        let mut has_shell_entry = false;
+        let configured_role = nodes[idxs[0]].role;
+        let language = nodes[idxs[0]].language.clone();
+
+        for &i in idxs {
+            if nodes[i].role == LayerRole::Shell
+                || is_di_provider[i]
+                || matches!(
+                    nodes[i].short_name.as_str(),
+                    "main" | "mount" | "handle_event"
+                )
+            {
+                has_shell_entry = true;
+            }
+            for &u in &incoming[i] {
+                if nodes[u].file.as_str() != *file {
+                    in_mods.insert(nodes[u].file.as_str());
+                }
+            }
+            for &v in &outgoing[i] {
+                if nodes[v].file.as_str() != *file {
+                    out_mods.insert(nodes[v].file.as_str());
+                }
+            }
+        }
+
+        let inbound_modules = in_mods.len();
+        let outbound_modules = out_mods.len();
+        let direct_ratio = if total > 0 {
+            direct_impure as f64 / total as f64
+        } else {
+            0.0
+        };
+        let pure_ratio = if total > 0 {
+            pure as f64 / total as f64
+        } else {
+            1.0
+        };
+
+        let (inferred_role, reason) = if configured_role == LayerRole::Shell || has_shell_entry {
+            (
+                InferredModuleRole::Shell,
+                "Contains shell entrypoints, route/task handlers, or DI providers".to_string(),
+            )
+        } else if inbound_modules == 0 && outbound_modules >= 2 && direct_impure > 0 {
+            (
+                InferredModuleRole::Shell,
+                format!(
+                    "Top-level orchestrator (0 inbound modules, calls {outbound_modules} modules)"
+                ),
+            )
+        } else if direct_impure > 0 && direct_ratio >= 0.60 {
+            (
+                InferredModuleRole::IoAdapter,
+                format!(
+                    "Thin I/O adapter ({direct_impure}/{total} functions directly access external state)"
+                ),
+            )
+        } else if direct_impure == 0 && (transitively_tainted == 0 || pure_ratio >= 0.80) {
+            (
+                InferredModuleRole::PureCore,
+                format!("{pure}/{total} functions are completely pure"),
+            )
+        } else {
+            (
+                InferredModuleRole::Mixed,
+                format!(
+                    "Crosses boundary ({pure} pure, {direct_impure} direct impure, {transitively_tainted} tainted)"
+                ),
+            )
+        };
+
+        role_by_file.insert(*file, inferred_role);
+        modules.push(ModuleBoundary {
+            file: (*file).to_string(),
+            language,
+            configured_role,
+            inferred_role,
+            total_functions: total,
+            pure_functions: pure,
+            direct_impure_functions: direct_impure,
+            transitively_tainted_functions: transitively_tainted,
+            inbound_modules,
+            outbound_modules,
+            reason,
+        });
+    }
+
+    // Detect cross-module edges where PureCore or Mixed code calls directly into an IoAdapter or impure callee
+    let mut crossings = Vec::new();
+    let mut seen_cross = HashSet::new();
+    for (u, node) in nodes.iter().enumerate() {
+        let from_role = role_by_file
+            .get(node.file.as_str())
+            .copied()
+            .unwrap_or(InferredModuleRole::Mixed);
+        if !matches!(
+            from_role,
+            InferredModuleRole::PureCore | InferredModuleRole::Mixed
+        ) {
+            continue;
+        }
+        for &v in &outgoing[u] {
+            let callee = &nodes[v];
+            if callee.file == node.file || callee.direct_effects.is_empty() {
+                continue;
+            }
+            let to_role = role_by_file
+                .get(callee.file.as_str())
+                .copied()
+                .unwrap_or(InferredModuleRole::Mixed);
+            if !seen_cross.insert((node.file.as_str(), callee.file.as_str(), callee.name.as_str())) {
+                continue;
+            }
+            let effects: Vec<EffectKind> = callee
+                .direct_effects
+                .iter()
+                .map(|e| e.kind)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            crossings.push(BoundaryCrossing {
+                from_file: node.file.clone(),
+                from_function: node.name.clone(),
+                to_file: callee.file.clone(),
+                to_function: callee.name.clone(),
+                to_role,
+                effects,
+            });
+        }
+    }
+    crossings.sort_by(|a, b| {
+        a.from_file
+            .cmp(&b.from_file)
+            .then_with(|| a.to_file.cmp(&b.to_file))
+            .then_with(|| a.to_function.cmp(&b.to_function))
+    });
+
+    (modules, crossings)
 }
 
 fn build_hoist_guidance(
@@ -739,5 +1034,65 @@ end
             .expect("Elixir capture-linked fetch_account leak");
         assert_eq!(ex_leak.depth, 2);
         assert!(ex_leak.effect_kinds.contains(&EffectKind::Db));
+    }
+
+    #[test]
+    fn test_inferred_boundaries_and_freed_if_hoisted() {
+        let entry_py = r#"
+def run_job(order):
+    return price_order(order)
+"#;
+        let pricing_py = r#"
+def price_order(order):
+    base = compute_subtotal(order)
+    tax = lookup_tax_rate(order)
+    return base + tax
+
+def compute_subtotal(order):
+    return sum(i.price for i in order.items)
+"#;
+        let tax_adapter_py = r#"
+def lookup_tax_rate(order):
+    return redis_client.get(f"tax:{order.state}")
+
+def write_tax_cache(state, rate):
+    return redis_client.setex(f"tax:{state}", 3600, rate)
+"#;
+        let mut nodes = extract_file_functions("app/entry.py", entry_py, LayerRole::Neutral);
+        nodes.extend(extract_file_functions("app/pricing.py", pricing_py, LayerRole::Neutral));
+        nodes.extend(extract_file_functions("app/tax_store.py", tax_adapter_py, LayerRole::Neutral));
+
+        let res = analyze_call_graph(&nodes, 3, 2);
+
+        // `tax_store.py` has 2/2 direct impure functions -> auto-inferred as `IoAdapter`!
+        let tax_mod = res
+            .modules
+            .iter()
+            .find(|m| m.file == "app/tax_store.py")
+            .expect("tax_store module");
+        assert_eq!(tax_mod.inferred_role, InferredModuleRole::IoAdapter);
+
+        // `pricing.py` calls into `tax_store.py::lookup_tax_rate` -> detected as a boundary crossing!
+        assert!(
+            res.crossings
+                .iter()
+                .any(|c| c.from_file == "app/pricing.py" && c.to_file == "app/tax_store.py"),
+            "expected crossing pricing.py -> tax_store.py, got {:?}",
+            res.crossings
+        );
+
+        // Exact counterfactual: hoisting `lookup_tax_rate` frees BOTH `price_order` and `run_job` (2 callers)
+        // AND flips `app/pricing.py` into a 100% pure module!
+        let leak = res
+            .leaks
+            .iter()
+            .find(|l| l.function == "lookup_tax_rate")
+            .expect("lookup_tax_rate leak");
+        assert_eq!(leak.freed_if_hoisted, 2);
+        assert!(
+            leak.freed_modules.contains(&"app/pricing.py".to_string()),
+            "hoisting lookup_tax_rate should free app/pricing.py: {:?}",
+            leak.freed_modules
+        );
     }
 }

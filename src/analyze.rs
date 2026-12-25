@@ -63,6 +63,7 @@ pub fn discover_files(repo_root: &Path, cfg: &Config, paths: &CompiledPaths) -> 
     let mut files = Vec::new();
     let walker = WalkBuilder::new(repo_root)
         .hidden(true)
+        .parents(false)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)

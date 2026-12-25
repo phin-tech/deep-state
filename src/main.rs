@@ -71,6 +71,21 @@ enum Commands {
         #[arg(long)]
         fail_on_core_violations: bool,
     },
+    /// Infer module boundaries (Shell, Pure Core, I/O Adapters, Mixed) and cross-boundary edges
+    Boundaries {
+        /// Output format (table, md, json)
+        #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+        format: OutputFormat,
+        /// Print a starter .deepstate.yaml inferred from the repo call graph
+        #[arg(long)]
+        suggest_config: bool,
+        /// Include test files in analysis
+        #[arg(long)]
+        include_tests: bool,
+        /// Max crossings shown in table/markdown
+        #[arg(long, default_value_t = 25)]
+        top: usize,
+    },
 }
 
 fn main() -> ExitCode {
@@ -88,6 +103,55 @@ fn run() -> Result<ExitCode> {
     let repo_root = fs::canonicalize(&cli.path)
         .with_context(|| format!("failed to resolve path {}", cli.path.display()))?;
     let mut cfg = Config::load(&repo_root, cli.config.as_deref())?;
+
+    if let Some(Commands::Boundaries {
+        format,
+        suggest_config,
+        include_tests,
+        top,
+    }) = cli.command
+    {
+        if include_tests {
+            cfg.include_tests = true;
+        }
+        let paths = cfg.compile_paths()?;
+        let files = analyze::discover_files(&repo_root, &cfg, &paths)?;
+        let nodes = analyze::extract_repo_functions(&repo_root, &files, &paths);
+        let analysis = graph::analyze_call_graph(&nodes, files.len(), cfg.min_depth);
+        let now = Utc::now();
+        let (commit, branch) = git_meta(&repo_root);
+        let repo_name = repo_root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "repo".into());
+        let scan = ScanResult {
+            schema_version: SCHEMA_VERSION,
+            meta: ScanMeta {
+                date: now.format("%Y-%m-%d").to_string(),
+                generated_at: now.to_rfc3339(),
+                repo: repo_name,
+                commit,
+                branch,
+                min_depth: cfg.min_depth,
+            },
+            summary: analysis.summary,
+            leaks: analysis.leaks,
+            modules: analysis.modules,
+            crossings: analysis.crossings,
+        };
+        if suggest_config {
+            print!("{}", report::render_suggested_config(&scan));
+            return Ok(ExitCode::SUCCESS);
+        }
+        let rendered = match format {
+            OutputFormat::Json => serde_json::to_string_pretty(&scan)? + "\n",
+            OutputFormat::Html => html::render_html(&scan)?,
+            OutputFormat::Md => report::render_boundaries_md(&scan, top),
+            OutputFormat::Table => report::render_boundaries_table(&scan, top),
+        };
+        print!("{rendered}");
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let (min_depth, top, include_tests, format, output, html_out, json_out, fail_core) =
         match cli.command {
@@ -110,7 +174,7 @@ fn run() -> Result<ExitCode> {
                 json,
                 fail_on_core_violations,
             ),
-            None => (None, None, false, OutputFormat::Table, None, None, None, false),
+            _ => (None, None, false, OutputFormat::Table, None, None, None, false),
         };
 
     if let Some(d) = min_depth {
@@ -145,6 +209,8 @@ fn run() -> Result<ExitCode> {
         },
         summary: analysis.summary,
         leaks: analysis.leaks,
+        modules: analysis.modules,
+        crossings: analysis.crossings,
     };
 
     if let Some(ref p) = html_out {
