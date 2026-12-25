@@ -7,7 +7,7 @@ use std::path::Path;
 use tree_sitter::{Language as TsLanguage, Node, Parser};
 
 use crate::config::{CompiledPaths, Config, is_supported_source, is_test_file};
-use crate::model::{EffectHit, EffectKind, FnNode, LayerRole};
+use crate::model::{EffectDirection, EffectHit, EffectKind, FnNode, LayerRole};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LangKind {
@@ -142,6 +142,24 @@ pub fn extract_file_functions(rel: &str, src: &str, role: LayerRole) -> Vec<FnNo
     let Some(lang) = LangKind::from_path(rel) else {
         return Vec::new();
     };
+
+    // File-level comment directives in the first 12 lines:
+    // - `deep-state-ignore-file` / `deep-state:ignore-file` -> skip file
+    // - `deep-state:shell` -> treat file as imperative shell
+    // - `deep-state:core` -> treat file as strict functional core
+    let mut effective_role = role;
+    for header_line in code.lines().take(12) {
+        let low = header_line.to_ascii_lowercase();
+        if low.contains("deep-state-ignore-file") || low.contains("deep-state:ignore-file") {
+            return Vec::new();
+        }
+        if low.contains("deep-state:shell") {
+            effective_role = LayerRole::Shell;
+        } else if low.contains("deep-state:core") {
+            effective_role = LayerRole::Core;
+        }
+    }
+
     let mut parser = Parser::new();
     if parser.set_language(&lang.ts_lang()).is_err() {
         return Vec::new();
@@ -152,15 +170,26 @@ pub fn extract_file_functions(rel: &str, src: &str, role: LayerRole) -> Vec<FnNo
     let bytes = code.as_bytes();
     let lines: Vec<&str> = code.lines().collect();
     let mut out = Vec::new();
-    collect_fns(tree.root_node(), bytes, &lines, rel, lang, role, None, &mut out);
+    collect_fns(
+        tree.root_node(),
+        bytes,
+        &lines,
+        rel,
+        lang,
+        effective_role,
+        None,
+        &mut out,
+    );
 
-    // For Python modules (not notebooks or shell scripts), also detect import-time top-level
-    // side effects (e.g. `MODEL = joblib.load(...)`, `DF = pd.read_parquet(...)`), skipping
-    // `if __name__ == "__main__":` blocks.
-    if lang == LangKind::Python
-        && !is_notebook
-        && role != LayerRole::Shell
-        && let Some(mod_node) = extract_python_module_effects(tree.root_node(), bytes, &lines, rel)
+    // For non-shell Python / TS / JS modules (not notebooks), detect import-time top-level
+    // side effects (e.g. `MODEL = joblib.load(...)`, `const pool = new Pool(...)`), skipping
+    // Python `if __name__ == "__main__":` blocks.
+    if matches!(
+        lang,
+        LangKind::Python | LangKind::TypeScript | LangKind::Tsx | LangKind::JavaScript
+    ) && !is_notebook
+        && effective_role != LayerRole::Shell
+        && let Some(mod_node) = extract_module_effects(tree.root_node(), bytes, &lines, rel, lang)
     {
         out.push(mod_node);
     }
@@ -207,11 +236,12 @@ fn extract_ipynb_python(raw: &str) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn extract_python_module_effects(
+fn extract_module_effects(
     root: Node,
     source: &[u8],
     lines: &[&str],
     rel: &str,
+    lang: LangKind,
 ) -> Option<FnNode> {
     let mut effects = Vec::new();
     let mut seen_effects = HashSet::new();
@@ -220,11 +250,50 @@ fn extract_python_module_effects(
 
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
-        if matches!(child.kind(), "function_definition" | "class_definition" | "decorated_definition") {
-            continue;
+        let k = child.kind();
+        if matches!(
+            k,
+            "function_definition"
+                | "class_definition"
+                | "decorated_definition"
+                | "function_declaration"
+                | "class_declaration"
+                | "export_statement"
+        ) {
+            // For TS/JS `export const x = ...`, still inspect non-function top-level initializers
+            if k != "export_statement" {
+                continue;
+            }
+            let mut has_fn = false;
+            let mut ec = child.walk();
+            for ch in child.children(&mut ec) {
+                if matches!(
+                    ch.kind(),
+                    "function_declaration" | "class_declaration" | "interface_declaration" | "type_alias_declaration"
+                ) {
+                    has_fn = true;
+                }
+                if matches!(ch.kind(), "lexical_declaration" | "variable_declaration") {
+                    let txt = ch.utf8_text(source).unwrap_or("");
+                    if txt.contains("=>") || txt.contains("function ") {
+                        has_fn = true;
+                    }
+                }
+            }
+            if has_fn {
+                continue;
+            }
         }
-        // Skip `if __name__ == "__main__":` entrypoint blocks
-        if child.kind() == "if_statement"
+        // Skip TS/JS top-level arrow function assignments (`const foo = () => { ... }`)
+        if matches!(k, "lexical_declaration" | "variable_declaration") {
+            let txt = child.utf8_text(source).unwrap_or("");
+            if txt.contains("=>") || txt.contains("function ") {
+                continue;
+            }
+        }
+        // Skip Python `if __name__ == "__main__":` entrypoint blocks
+        if lang == LangKind::Python
+            && k == "if_statement"
             && child
                 .utf8_text(source)
                 .map(|t| t.contains("__name__") && t.contains("__main__"))
@@ -236,7 +305,7 @@ fn extract_python_module_effects(
             child,
             source,
             lines,
-            LangKind::Python,
+            lang,
             &mut effects,
             &mut seen_effects,
             &mut raw_calls,
@@ -252,12 +321,11 @@ fn extract_python_module_effects(
     Some(FnNode {
         id: format!("{rel}::<module>@{start_line}"),
         file: rel.to_string(),
-        language: "python".to_string(),
+        language: lang.label().to_string(),
         name: "<module> (import-time)".to_string(),
         short_name: "<module>".to_string(),
         start_line,
         end_line,
-        // Import-time side effects in non-shell Python modules are treated as core violations
         role: LayerRole::Core,
         direct_effects: effects,
         raw_calls,
@@ -300,6 +368,25 @@ fn collect_fns(
         let start_line = node.start_position().row + 1;
         let end_line = node.end_position().row + 1;
 
+        // Check up to 3 lines immediately above the function for function-level directives
+        // (`deep-state-ignore`, `deep-state:ignore`, `deep-state:shell`, `deep-state:core`).
+        let mut fn_ignored = false;
+        let mut fn_role = role;
+        let check_from = start_line.saturating_sub(4);
+        for line_idx in check_from..start_line.saturating_sub(1) {
+            if let Some(l) = lines.get(line_idx) {
+                let low = l.to_ascii_lowercase();
+                if low.contains("deep-state-ignore") || low.contains("deep-state:ignore") {
+                    fn_ignored = true;
+                }
+                if low.contains("deep-state:shell") {
+                    fn_role = LayerRole::Shell;
+                } else if low.contains("deep-state:core") {
+                    fn_role = LayerRole::Core;
+                }
+            }
+        }
+
         let mut effects = Vec::new();
         let mut seen_effects = HashSet::new();
         let mut raw_calls = Vec::new();
@@ -314,6 +401,9 @@ fn collect_fns(
             &mut raw_calls,
             &mut seen_calls,
         );
+        if fn_ignored {
+            effects.clear();
+        }
 
         let id = format!("{rel}::{name}@{start_line}");
         out.push(FnNode {
@@ -324,7 +414,7 @@ fn collect_fns(
             short_name,
             start_line,
             end_line,
-            role,
+            role: fn_role,
             direct_effects: effects,
             raw_calls,
         });
@@ -360,11 +450,12 @@ fn walk_body(
         .unwrap_or(false);
 
     if !line_ignored
-        && let Some((kind, expr)) = detect_effect_node(node, source, lang)
+        && let Some((kind, direction, expr)) = detect_effect_node(node, source, lang)
         && seen_effects.insert((kind, line_no))
     {
         effects.push(EffectHit {
             kind,
+            direction,
             line: line_no,
             expr: compact(&expr, 68),
         });
@@ -391,12 +482,20 @@ fn walk_body(
     }
 }
 
-fn detect_effect_node(node: Node, source: &[u8], lang: LangKind) -> Option<(EffectKind, String)> {
+fn detect_effect_node(
+    node: Node,
+    source: &[u8],
+    lang: LangKind,
+) -> Option<(EffectKind, EffectDirection, String)> {
     let kind = node.kind();
 
     // Language-specific global statement / attribute nodes
     if lang == LangKind::Python && kind == "global_statement" {
-        return Some((EffectKind::GlobalState, node.utf8_text(source).ok()?.to_string()));
+        return Some((
+            EffectKind::GlobalState,
+            EffectDirection::Write,
+            node.utf8_text(source).ok()?.to_string(),
+        ));
     }
 
     // Call-like or member-access expressions
@@ -421,10 +520,59 @@ fn detect_effect_node(node: Node, source: &[u8], lang: LangKind) -> Option<(Effe
 
     // Match ambient attribute reads (env / browser storage) without requiring call parens
     if is_attr {
-        return match_ambient_attr(head, lang).map(|k| (k, text.to_string()));
+        return match_ambient_attr(head, lang)
+            .map(|k| (k, EffectDirection::Read, text.to_string()));
     }
 
-    match_effect_call(head, text, lang).map(|k| (k, text.to_string()))
+    match_effect_call(head, text, lang).map(|k| {
+        let dir = infer_direction(head, k);
+        (k, dir, text.to_string())
+    })
+}
+
+fn infer_direction(head: &str, kind: EffectKind) -> EffectDirection {
+    let low = head.to_ascii_lowercase();
+    if matches!(kind, EffectKind::Clock | EffectKind::Random) {
+        return EffectDirection::Read;
+    }
+    if low.contains("write")
+        || low.contains("save")
+        || low.contains("dump")
+        || low.contains("insert")
+        || low.contains("update")
+        || low.contains("delete")
+        || low.contains("remove")
+        || low.contains("unlink")
+        || low.contains("mkdir")
+        || low.contains("commit")
+        || low.contains("flush")
+        || low.contains("rollback")
+        || low.contains("merge")
+        || low.contains("put_")
+        || low.contains("set_")
+        || low.contains("setenv")
+        || low.contains("setitem")
+        || low.contains("log_")
+        || low.contains("wandb.log")
+        || low.contains("upload")
+        || low.contains("post")
+        || low.contains("broadcast")
+        || low.contains("chdir")
+        || low.contains("push")
+        || low.contains(".to_")
+        || low.contains(".sink_")
+        || low.contains(".add")
+        || low.contains(".create")
+        || low.contains("savefig")
+        || low.contains("plt.show")
+        || low.contains("path.append")
+        || low.contains("path.insert")
+        || low.contains("filterwarnings")
+    {
+        EffectDirection::Write
+    } else {
+        EffectDirection::Read
+    }
 }
 
 fn match_ambient_attr(head: &str, lang: LangKind) -> Option<EffectKind> {
@@ -513,7 +661,7 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                 return Some(EffectKind::Random);
             }
 
-            // Warehouses, Lakehouses, Spark, DuckDB, SQL & Feature Stores (check before generic FS)
+            // Warehouses, Lakehouses, Spark, DuckDB, SQLAlchemy / ORMs & Feature Stores
             if matches!(
                 h,
                 "pd.read_sql"
@@ -533,7 +681,16 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                     | "pymysql.connect"
                     | "pyodbc.connect"
                     | "create_engine"
+                    | "create_async_engine"
                     | "sqlalchemy.create_engine"
+                    | "sqlalchemy.ext.asyncio.create_async_engine"
+                    | "sessionmaker"
+                    | "async_sessionmaker"
+                    | "Session"
+                    | "SessionLocal"
+                    | "AsyncSession"
+                    | "MongoClient"
+                    | "pymongo.MongoClient"
                     | "snowflake.connector.connect"
                     | "bigquery.Client"
                     | "redshift_connector.connect"
@@ -548,10 +705,36 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                 || h.ends_with(".execute")
                 || h.ends_with(".executemany")
                 || h.ends_with(".commit")
+                || h.ends_with(".rollback")
+                || h.ends_with(".flush")
+                || h.ends_with(".scalars")
+                || h.ends_with(".scalar")
+                || h.ends_with(".scalar_one")
+                || h.ends_with(".scalar_one_or_none")
+                || h.ends_with(".add_all")
                 || h.ends_with(".saveAsTable")
+                || matches!(
+                    h,
+                    "session.add"
+                        | "session.delete"
+                        | "session.merge"
+                        | "session.get"
+                        | "session.refresh"
+                        | "session.query"
+                        | "db.add"
+                        | "db.delete"
+                        | "db.merge"
+                        | "db.get"
+                        | "db.refresh"
+                        | "db.query"
+                        | "db_session.add"
+                        | "db_session.query"
+                )
                 || h.starts_with("spark.read.")
                 || h.starts_with("SparkSession.builder")
                 || h.starts_with("feast.")
+                || h.starts_with("alembic.")
+                || h.starts_with("sqlmodel.")
                 || h.contains(".objects.")
             {
                 return Some(EffectKind::Db);
@@ -695,31 +878,75 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
             None
         }
         LangKind::TypeScript | LangKind::Tsx | LangKind::JavaScript => {
+            if matches!(h, "dotenv.config" | "Deno.env.get" | "Deno.env.set") {
+                return Some(EffectKind::Env);
+            }
             if h == "Date.now" || (full.starts_with("new Date(") && full.replace(' ', "") == "new Date()") {
                 return Some(EffectKind::Clock);
             }
             if h == "Math.random" || h == "crypto.randomUUID" || h == "crypto.getRandomValues" {
                 return Some(EffectKind::Random);
             }
-            if h == "fetch" || h.starts_with("axios.") || h.starts_with("http.request") || h.starts_with("https.request") {
+            if h == "fetch"
+                || h.starts_with("axios.")
+                || h.starts_with("got.")
+                || h.starts_with("ky.")
+                || h.starts_with("undici.")
+                || h.starts_with("http.request")
+                || h.starts_with("https.request")
+                || h.starts_with("s3.send")
+                || h.starts_with("s3Client.send")
+            {
                 return Some(EffectKind::Network);
             }
-            if h.starts_with("fs.") || h.starts_with("fsPromises.") || h.ends_with("readFileSync") || h.ends_with("writeFileSync") {
+            if h.starts_with("fs.")
+                || h.starts_with("fsPromises.")
+                || h.starts_with("fs.promises.")
+                || matches!(
+                    h,
+                    "Bun.file"
+                        | "Bun.write"
+                        | "Deno.readTextFile"
+                        | "Deno.writeTextFile"
+                        | "os.homedir"
+                        | "os.tmpdir"
+                        | "process.cwd"
+                )
+                || h.ends_with("readFileSync")
+                || h.ends_with("writeFileSync")
+                || h.ends_with("readFile")
+                || h.ends_with("writeFile")
+            {
                 return Some(EffectKind::Fs);
             }
             if h.starts_with("child_process.") || matches!(h, "exec" | "execSync" | "spawn" | "spawnSync") {
                 return Some(EffectKind::Exec);
             }
-            if h.starts_with("localStorage.") || h.starts_with("sessionStorage.") {
+            if h.starts_with("localStorage.")
+                || h.starts_with("sessionStorage.")
+                || h == "process.chdir"
+            {
                 return Some(EffectKind::GlobalState);
             }
-            if h.starts_with("prisma.") || h.starts_with("db.") || h.ends_with(".query") {
+            if h.starts_with("prisma.")
+                || h.starts_with("db.")
+                || h.starts_with("supabase.")
+                || h.starts_with("dataSource.")
+                || h.starts_with("pool.")
+                || h.starts_with("redis.")
+                || h.starts_with("dynamo.")
+                || matches!(h, "knex" | "createClient" | "Pool" | "Database" | "getRepository")
+                || h.ends_with(".query")
+                || h.ends_with(".createQueryBuilder")
+            {
                 return Some(EffectKind::Db);
             }
             None
         }
         LangKind::Go => {
-            if matches!(h, "os.Getenv" | "os.LookupEnv" | "os.Environ" | "os.Setenv") {
+            if matches!(h, "os.Getenv" | "os.LookupEnv" | "os.Environ" | "os.Setenv")
+                || h.starts_with("viper.Get")
+            {
                 return Some(EffectKind::Env);
             }
             if matches!(h, "time.Now" | "time.Since" | "time.Until") {
@@ -739,10 +966,12 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                     | "os.RemoveAll"
                     | "os.MkdirAll"
                     | "os.Stat"
+                    | "os.Getwd"
             ) {
                 return Some(EffectKind::Fs);
             }
             if matches!(h, "http.Get" | "http.Post" | "http.PostForm" | "http.Head")
+                || h.starts_with("net.Dial")
                 || h.ends_with(".Do")
             {
                 return Some(EffectKind::Network);
@@ -750,13 +979,17 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
             if matches!(h, "exec.Command" | "exec.CommandContext") {
                 return Some(EffectKind::Exec);
             }
-            if h.ends_with(".Query")
+            if matches!(h, "sql.Open" | "pgx.Connect" | "pgxpool.New" | "gorm.Open" | "redis.NewClient")
+                || h.ends_with(".Query")
                 || h.ends_with(".QueryRow")
                 || h.ends_with(".QueryContext")
                 || h.ends_with(".Exec")
                 || h.ends_with(".ExecContext")
             {
                 return Some(EffectKind::Db);
+            }
+            if h == "os.Chdir" {
+                return Some(EffectKind::GlobalState);
             }
             None
         }
@@ -769,6 +1002,7 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                     | "std::env::var_os"
                     | "env::vars"
                     | "std::env::vars"
+                    | "env::current_dir"
             ) {
                 return Some(EffectKind::Env);
             }
@@ -796,19 +1030,33 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                     | "std::fs::read"
                     | "std::fs::read_to_string"
                     | "std::fs::write"
+                    | "tokio::fs::read"
+                    | "tokio::fs::read_to_string"
+                    | "tokio::fs::write"
                     | "File::open"
                     | "File::create"
             ) {
                 return Some(EffectKind::Fs);
             }
-            if h.starts_with("reqwest::") || h.starts_with("ureq::") {
+            if h.starts_with("reqwest::") || h.starts_with("ureq::") || h.starts_with("std::net::") {
                 return Some(EffectKind::Network);
             }
-            if h == "Command::new" || h == "std::process::Command::new" {
+            if matches!(
+                h,
+                "Command::new" | "std::process::Command::new" | "tokio::process::Command::new"
+            ) {
                 return Some(EffectKind::Exec);
             }
-            if h.starts_with("sqlx::query") || h.starts_with("diesel::") {
+            if h.starts_with("sqlx::")
+                || h.starts_with("diesel::")
+                || h.starts_with("sea_orm::")
+                || h == "Connection::open"
+                || h == "rusqlite::Connection::open"
+            {
                 return Some(EffectKind::Db);
+            }
+            if h == "env::set_current_dir" || h == "std::env::set_current_dir" {
+                return Some(EffectKind::GlobalState);
             }
             None
         }
@@ -818,9 +1066,11 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                 "System.get_env"
                     | "System.fetch_env"
                     | "System.fetch_env!"
+                    | "System.put_env"
                     | "Application.get_env"
                     | "Application.fetch_env"
                     | "Application.fetch_env!"
+                    | "Application.put_env"
             ) {
                 return Some(EffectKind::Env);
             }
@@ -858,10 +1108,23 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
             if matches!(h, "System.cmd" | "Port.open") {
                 return Some(EffectKind::Exec);
             }
-            if h.starts_with("Repo.") || h.ends_with(".Repo.get") || h.ends_with(".Repo.all") || h.ends_with(".Repo.one") || h.ends_with(".Repo.insert") || h.ends_with(".Repo.update") || h.ends_with(".Repo.delete") || h.ends_with(".Repo.transaction") {
+            if h.starts_with("Repo.")
+                || h.contains(".Repo.")
+                || h.starts_with("Ecto.Adapters.SQL.")
+                || h.starts_with("Redix.")
+                || h.starts_with(":mnesia.")
+            {
                 return Some(EffectKind::Db);
             }
-            if h.starts_with(":ets.") || h.starts_with("Agent.") || h.starts_with("Process.get") || h.starts_with("Process.put") || h.starts_with("GenServer.call") {
+            if h.starts_with(":ets.")
+                || h.starts_with("Agent.")
+                || h.starts_with("Cachex.")
+                || h.starts_with("Process.get")
+                || h.starts_with("Process.put")
+                || h.starts_with("GenServer.call")
+                || h.starts_with("GenServer.cast")
+                || h.starts_with("Phoenix.PubSub.broadcast")
+            {
                 return Some(EffectKind::GlobalState);
             }
             None

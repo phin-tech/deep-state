@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::model::{DeepLeak, EffectCounts, EffectKind, FnNode, LayerRole, ScanSummary};
+use crate::model::{
+    DeepLeak, EffectCounts, EffectDirection, EffectKind, FnNode, LayerRole, ScanSummary,
+};
 
 /// Names too generic to link unambiguously across different files.
 const AMBIGUOUS_NAMES: &[&str] = &[
@@ -238,6 +240,7 @@ pub fn analyze_call_graph(
             .collect::<Vec<_>>()
             .join(", ");
         let primary_kind = effect_kinds[0];
+        let injection_hint = build_hoist_guidance(node, d, &example_chain, primary_kind);
         let reason = if is_core_violation {
             format!(
                 "Core boundary violation: `{}` accesses {} directly inside a functional-core module (depth {}, taints {} pure caller(s)).",
@@ -266,7 +269,7 @@ pub fn analyze_call_graph(
             effects: node.direct_effects.clone(),
             score,
             reason,
-            injection_hint: primary_kind.injection_hint().to_string(),
+            injection_hint,
         });
     }
 
@@ -310,6 +313,55 @@ pub fn analyze_call_graph(
             effects_by_kind,
         },
         leaks,
+    }
+}
+
+fn build_hoist_guidance(
+    node: &FnNode,
+    depth: usize,
+    chain: &[String],
+    primary_kind: EffectKind,
+) -> String {
+    let reads: Vec<&str> = node
+        .direct_effects
+        .iter()
+        .filter(|e| e.direction == EffectDirection::Read)
+        .map(|e| e.expr.as_str())
+        .collect();
+    let writes: Vec<&str> = node
+        .direct_effects
+        .iter()
+        .filter(|e| e.direction == EffectDirection::Write)
+        .map(|e| e.expr.as_str())
+        .collect();
+
+    let shell_target = if chain.len() >= 2 {
+        chain[0].as_str()
+    } else {
+        "the imperative shell boundary"
+    };
+    let hop_note = if depth >= 1 && chain.len() >= 2 {
+        format!(" up {depth} hop(s) to `{shell_target}`")
+    } else {
+        format!(" out to {shell_target}")
+    };
+
+    match (!reads.is_empty(), !writes.is_empty()) {
+        (true, true) => format!(
+            "Mixed read+write: hoist reads (`{}`) as inputs{hop_note}, and return write payloads (`{}`) from `{}` for `{shell_target}` to persist.",
+            reads[0], writes[0], node.name
+        ),
+        (false, true) => format!(
+            "Push WRITE up: stop executing `{}` inside `{}`; return plain data/events and let `{shell_target}` persist/emit them.",
+            writes[0], node.name
+        ),
+        (true, false) => format!(
+            "Push READ up: hoist `{}`{hop_note} and pass the loaded value as a parameter into `{}`. {}",
+            reads[0],
+            node.name,
+            primary_kind.injection_hint()
+        ),
+        (false, false) => primary_kind.injection_hint().to_string(),
     }
 }
 
@@ -452,5 +504,58 @@ if __name__ == "__main__":
             .expect("notebook buried SQL leak");
         assert_eq!(nb_leak.depth, 2);
         assert!(nb_leak.effect_kinds.contains(&EffectKind::Db));
+    }
+
+    #[test]
+    fn test_sqlalchemy_node_ts_hoist_guidance_and_comment_directives() {
+        let py_sa = r#"
+def handle_order(session, order_id):
+    return recalc_discount(session, order_id)
+
+def recalc_discount(session, order_id):
+    return save_discount(session, order_id)
+
+def save_discount(session, order_id):
+    session.add(order_id)
+    session.commit()
+"#;
+        let ts_node = r#"
+export function runSync() {
+    return buildPayload();
+}
+function buildPayload() {
+    return loadConfig();
+}
+function loadConfig() {
+    return pool.query("SELECT * FROM cfg");
+}
+"#;
+        let ignored_file = r#"
+// deep-state:shell
+export function fetchEverything() {
+    return fetch("https://example.com");
+}
+"#;
+        let ignored_fn = r#"
+# deep-state-ignore: intentional read-only cache adapter
+def read_static_lookup():
+    return open("static.json").read()
+"#;
+        let mut nodes = extract_file_functions("app/orders.py", py_sa, LayerRole::Neutral);
+        nodes.extend(extract_file_functions("src/sync.ts", ts_node, LayerRole::Neutral));
+        nodes.extend(extract_file_functions("src/domain/adapter.ts", ignored_file, LayerRole::Core));
+        nodes.extend(extract_file_functions("app/domain/cache.py", ignored_fn, LayerRole::Core));
+
+        let res = analyze_call_graph(&nodes, 4, 2);
+        let sa = res.leaks.iter().find(|l| l.function == "save_discount").expect("SQLAlchemy leak");
+        assert!(sa.injection_hint.contains("Push WRITE up"));
+        assert!(sa.injection_hint.contains("handle_order"));
+
+        let ts = res.leaks.iter().find(|l| l.function == "loadConfig").expect("Node/TS pool.query leak");
+        assert!(ts.injection_hint.contains("Push READ up"));
+        assert!(ts.injection_hint.contains("runSync"));
+
+        assert!(res.leaks.iter().all(|l| l.file != "src/domain/adapter.ts"), "deep-state:shell should override core");
+        assert!(res.leaks.iter().all(|l| l.function != "read_static_lookup"), "function-level deep-state-ignore should suppress");
     }
 }

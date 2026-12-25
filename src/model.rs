@@ -66,9 +66,17 @@ pub enum LayerRole {
     Neutral,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectDirection {
+    Read,
+    Write,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectHit {
     pub kind: EffectKind,
+    pub direction: EffectDirection,
     pub line: usize,
     pub expr: String,
 }

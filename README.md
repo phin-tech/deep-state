@@ -33,7 +33,10 @@ When a helper 4 calls deep reaches directly for `os.getenv`, `datetime.now`, `Re
 
 Also detects **import-time side effects** in non-shell Python modules (e.g. `MODEL = joblib.load(...)` or `DF = pd.read_parquet(...)` at module top level, while ignoring `if __name__ == "__main__":`) and extracts code cells from **Jupyter notebooks (`.ipynb`)**.
 
-Suppress an intentional exception on any line with `// deep-state-ignore` or `# deep-state-ignore`.
+Suppress or annotate intentional shell boundaries with comments (works in `#` and `//` across all 6 languages):
+- **Line-level:** `# deep-state-ignore: reason` or `// deep-state-ignore: reason`
+- **Function-level:** put `# deep-state-ignore` or `# deep-state:shell` on the line right above a function
+- **File-level:** put `# deep-state:shell`, `# deep-state:core`, or `# deep-state-ignore-file` in the first 12 lines
 
 ---
 

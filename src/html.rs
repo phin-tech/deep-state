@@ -225,7 +225,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     const chainHtml = (l.example_chain || []).map((c, idx, arr) =>
       `<span class="chain-node ${idx === arr.length - 1 ? "leaf" : ""}">${esc(c)}</span>${idx < arr.length - 1 ? "<span>→</span>" : ""}`
     ).join("");
-    const effsHtml = (l.effects || []).map(e => `<tr><td class="num">L${e.line}</td><td><span class="badge b-eff">${esc(e.kind)}</span></td><td class="mono" style="font-size:12px;">${esc(e.expr)}</td></tr>`).join("");
+    const effsHtml = (l.effects || []).map(e => `<tr><td class="num">L${e.line}</td><td><span class="badge b-eff">${esc(e.kind)} · ${esc(e.direction || "read")}</span></td><td class="mono" style="font-size:12px;">${esc(e.expr)}</td></tr>`).join("");
     const callersHtml = (l.tainted_sample || []).length
       ? `<ul style="padding-left:18px;margin:0;">${l.tainted_sample.map(c => `<li class="mono" style="font-size:12px;margin-bottom:3px;">${esc(c)}</li>`).join("")}</ul>`
       : '<div class="empty">No pure callers transitively tainted (direct core boundary violation).</div>';

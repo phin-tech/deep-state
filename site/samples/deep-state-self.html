@@ -119,7 +119,7 @@
   <div class="drawer-body" id="drawer-body"></div>
 </aside>
 
-<script id="deep-state-data" type="application/json">{"schema_version":1,"meta":{"date":"2026-12-25","generated_at":"2026-12-25T18:59:28.719843+00:00","repo":"deep-state","commit":"uncommitted","branch":"HEAD","min_depth":2},"summary":{"total_files":7,"total_functions":40,"pure_functions":35,"direct_impure_functions":4,"transitively_tainted_functions":1,"core_purity_pct":94.6,"deep_leaks":0,"core_violations":0,"effects_by_kind":{"env":0,"clock":0,"random":0,"fs":0,"network":0,"db":0,"exec":0,"global_state":0}},"leaks":[]}</script>
+<script id="deep-state-data" type="application/json">{"schema_version":1,"meta":{"date":"2026-12-25","generated_at":"2026-12-25T19:05:45.926413+00:00","repo":"deep-state","commit":"9a81058","branch":"main","min_depth":2},"summary":{"total_files":7,"total_functions":44,"pure_functions":39,"direct_impure_functions":4,"transitively_tainted_functions":1,"core_purity_pct":95.1,"deep_leaks":0,"core_violations":0,"effects_by_kind":{"env":0,"clock":0,"random":0,"fs":0,"network":0,"db":0,"exec":0,"global_state":0}},"leaks":[]}</script>
 <script>
 (function () {
   const DATA = JSON.parse(document.getElementById("deep-state-data").textContent);
@@ -205,7 +205,7 @@
     const chainHtml = (l.example_chain || []).map((c, idx, arr) =>
       `<span class="chain-node ${idx === arr.length - 1 ? "leaf" : ""}">${esc(c)}</span>${idx < arr.length - 1 ? "<span>→</span>" : ""}`
     ).join("");
-    const effsHtml = (l.effects || []).map(e => `<tr><td class="num">L${e.line}</td><td><span class="badge b-eff">${esc(e.kind)}</span></td><td class="mono" style="font-size:12px;">${esc(e.expr)}</td></tr>`).join("");
+    const effsHtml = (l.effects || []).map(e => `<tr><td class="num">L${e.line}</td><td><span class="badge b-eff">${esc(e.kind)} · ${esc(e.direction || "read")}</span></td><td class="mono" style="font-size:12px;">${esc(e.expr)}</td></tr>`).join("");
     const callersHtml = (l.tainted_sample || []).length
       ? `<ul style="padding-left:18px;margin:0;">${l.tainted_sample.map(c => `<li class="mono" style="font-size:12px;margin-bottom:3px;">${esc(c)}</li>`).join("")}</ul>`
       : '<div class="empty">No pure callers transitively tainted (direct core boundary violation).</div>';
