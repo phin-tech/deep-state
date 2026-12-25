@@ -71,6 +71,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; font-family: var(--mono); white-space: nowrap; }
   .b-core { background: var(--crimson-bg); color: var(--crimson); border: 1px solid #fecaca; }
   .b-neutral { background: var(--orange-bg); color: var(--orange); border: 1px solid #fed7aa; }
+  .b-warn { background: var(--amber-bg); color: var(--amber); border: 1px solid #fde68a; }
   .b-eff { background: var(--surface-subtle); color: var(--ink-muted); border: 1px solid var(--border); margin-right: 4px; }
   .chain { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0 14px; }
   .chain-node { padding: 4px 8px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); font-family: var(--mono); font-size: 12px; }
@@ -162,9 +163,9 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   const s = DATA.summary;
   const kpis = [
     { label: "Core Purity", val: `${s.core_purity_pct.toFixed(1)}%`, color: s.core_purity_pct >= 80 ? "var(--green)" : s.core_purity_pct >= 50 ? "var(--amber)" : "var(--crimson)", sub: `${s.pure_functions} / ${s.total_functions} total functions pure` },
-    { label: "Deep Leaks", val: s.deep_leaks, color: s.deep_leaks > 0 ? "var(--orange)" : "var(--green)", sub: `${s.core_violations} inside core_paths` },
-    { label: "Tainted Callers", val: s.transitively_tainted_functions, color: s.transitively_tainted_functions > 0 ? "var(--amber)" : "var(--ink)", sub: "Pure functions made impure by callees" },
-    { label: "Direct Impure", val: s.direct_impure_functions, color: "var(--ink)", sub: `Across ${s.total_files} parsed files` }
+    { label: "Deep Leaks", val: s.deep_leaks - (s.di_warnings || 0), color: (s.deep_leaks - (s.di_warnings || 0)) > 0 ? "var(--orange)" : "var(--green)", sub: `${s.core_violations} ambient core violations` },
+    { label: "DI Warnings", val: s.di_warnings || 0, color: (s.di_warnings || 0) > 0 ? "var(--amber)" : "var(--ink)", sub: "Injected I/O clients threaded deep" },
+    { label: "Tainted Callers", val: s.transitively_tainted_functions, color: s.transitively_tainted_functions > 0 ? "var(--amber)" : "var(--ink)", sub: `Across ${s.total_files} parsed files` }
   ];
   document.getElementById("kpi-grid").innerHTML = kpis.map(k => `
     <div class="kpi">
@@ -176,17 +177,22 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
   const leaks = DATA.leaks || [];
   let activeEffect = "all", query = "";
-  const allKinds = ["all", ...Array.from(new Set(leaks.flatMap(l => l.effect_kinds)))];
+  const allKinds = ["all", "ambient_only", "di_warning", ...Array.from(new Set(leaks.flatMap(l => l.effect_kinds)))];
 
   function renderFilters() {
     const el = document.getElementById("effect-filters");
-    el.innerHTML = allKinds.map(k => `<button class="filter-pill ${activeEffect === k ? "active" : ""}" data-k="${esc(k)}">${k === "all" ? `All (${leaks.length})` : esc(k)}</button>`).join("");
+    el.innerHTML = allKinds.map(k => {
+      const label = k === "all" ? `All (${leaks.length})` : k === "ambient_only" ? "Ambient Leaks" : k === "di_warning" ? "DI Warnings" : k;
+      return `<button class="filter-pill ${activeEffect === k ? "active" : ""}" data-k="${esc(k)}">${esc(label)}</button>`;
+    }).join("");
     el.querySelectorAll(".filter-pill").forEach(b => b.addEventListener("click", () => { activeEffect = b.dataset.k; renderFilters(); renderTable(); }));
   }
 
   function renderTable() {
     const rows = leaks.filter(l => {
-      if (activeEffect !== "all" && !(l.effect_kinds || []).includes(activeEffect)) return false;
+      if (activeEffect === "ambient_only" && l.severity === "warning") return false;
+      if (activeEffect === "di_warning" && l.severity !== "warning") return false;
+      if (!["all", "ambient_only", "di_warning"].includes(activeEffect) && !(l.effect_kinds || []).includes(activeEffect)) return false;
       if (query) {
         const hay = `${l.file} ${l.function} ${(l.effect_kinds || []).join(" ")} ${l.reason}`.toLowerCase();
         if (!hay.includes(query)) return false;
@@ -200,7 +206,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     }
     tbody.innerHTML = rows.map(l => `
       <tr class="clickable" data-id="${esc(l.id)}">
-        <td><span class="badge b-${l.role === "core" ? "core" : "neutral"}">${l.role === "core" ? "CORE" : "DEEP"}</span></td>
+        <td>${l.severity === "warning" ? '<span class="badge b-warn">DI WARN</span>' : `<span class="badge b-${l.role === "core" ? "core" : "neutral"}">${l.role === "core" ? "CORE" : "DEEP"}</span>`}</td>
         <td class="right num" style="font-weight:700;">${l.score.toFixed(1)}</td>
         <td class="right num">d=${l.depth}</td>
         <td class="right num">${l.tainted_callers}</td>
@@ -218,7 +224,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   function openDrawer(l) {
     document.getElementById("drawer-title").textContent = `${l.file}:${l.start_line} — ${l.function}`;
     document.getElementById("drawer-sub").innerHTML = `
-      <span class="badge b-${l.role === "core" ? "core" : "neutral"}">${l.role.toUpperCase()}</span>
+      ${l.severity === "warning" ? '<span class="badge b-warn">DI WARNING</span>' : `<span class="badge b-${l.role === "core" ? "core" : "neutral"}">${l.role.toUpperCase()}</span>`}
       <span class="badge b-eff">depth=${l.depth}</span>
       <span class="badge b-eff">taints ${l.tainted_callers} pure caller(s)</span>
     `;

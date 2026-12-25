@@ -1,7 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::model::{
-    DeepLeak, EffectCounts, EffectDirection, EffectKind, FnNode, LayerRole, ScanSummary,
+    DeepLeak, EffectCounts, EffectDirection, EffectKind, FnNode, LayerRole, LeakSeverity,
+    ScanSummary,
 };
 
 /// Names too generic to link unambiguously across different files.
@@ -107,6 +108,24 @@ pub fn analyze_call_graph(
         }
     }
 
+    // Resolve FastAPI `Depends(provider)` / `Security(provider)` DI provider functions so
+    // shell-wired providers (`get_db`, `get_redis`, `get_current_user`) are treated as shell entrypoints.
+    let mut is_di_provider = vec![false; n];
+    for node in nodes {
+        for prov in &node.di_providers {
+            let short = prov.rsplit(['.', ':']).next().unwrap_or(prov).trim();
+            if let Some(cands) = by_file_short
+                .get(&(node.file.as_str(), short))
+                .or_else(|| by_qualified.get(prov.as_str()))
+                .or_else(|| by_short.get(short))
+            {
+                for &idx in cands {
+                    is_di_provider[idx] = true;
+                }
+            }
+        }
+    }
+
     // BFS from shell / root entrypoints to compute shortest call depth + parent pointer for chain display
     let mut depth: Vec<Option<usize>> = vec![None; n];
     let mut parent: Vec<Option<usize>> = vec![None; n];
@@ -114,6 +133,7 @@ pub fn analyze_call_graph(
 
     for (i, node) in nodes.iter().enumerate() {
         let is_entry = node.role == LayerRole::Shell
+            || is_di_provider[i]
             || incoming[i].is_empty()
             || matches!(node.short_name.as_str(), "main" | "mount" | "handle_event" | "call");
         if is_entry {
@@ -156,6 +176,7 @@ pub fn analyze_call_graph(
     let mut effects_by_kind = EffectCounts::default();
     let mut direct_impure_functions = 0usize;
     let mut core_violations = 0usize;
+    let mut di_warnings = 0usize;
 
     for (idx, node) in nodes.iter().enumerate() {
         if node.direct_effects.is_empty() {
@@ -164,8 +185,13 @@ pub fn analyze_call_graph(
         direct_impure_functions += 1;
 
         let d = depth[idx].unwrap_or(0);
-        let is_core_violation = node.role == LayerRole::Core;
-        let is_deep_leak = (node.role != LayerRole::Shell && d >= min_depth) || is_core_violation;
+        let eff_role = if is_di_provider[idx] {
+            LayerRole::Shell
+        } else {
+            node.role
+        };
+        let is_core_violation = eff_role == LayerRole::Core;
+        let is_deep_leak = (eff_role != LayerRole::Shell && d >= min_depth) || is_core_violation;
 
         // Reverse BFS to find callers tainted by this node
         let mut visited_callers = HashSet::new();
@@ -190,12 +216,22 @@ pub fn analyze_call_graph(
         let tainted_callers = pure_tainted.len();
 
         // Also flag neutral functions at depth 1 if they taint >= 3 otherwise-pure callers
-        let is_wide_taint = node.role != LayerRole::Shell && d >= 1 && tainted_callers >= 3;
+        let is_wide_taint = eff_role != LayerRole::Shell && d >= 1 && tainted_callers >= 3;
         if !is_deep_leak && !is_wide_taint {
             continue;
         }
 
-        if is_core_violation {
+        // Distinguish hidden ambient effects (Error) from explicitly parameter/instance-injected DI handles (Warning)
+        let all_injected = node.direct_effects.iter().all(|e| e.injected);
+        let severity = if all_injected {
+            LeakSeverity::Warning
+        } else {
+            LeakSeverity::Error
+        };
+
+        if severity == LeakSeverity::Warning {
+            di_warnings += 1;
+        } else if is_core_violation {
             core_violations += 1;
         }
 
@@ -231,7 +267,12 @@ pub fn analyze_call_graph(
         let blast_term =
             (1.0 + tainted_callers as f64).ln() / ((1.0 + tainted_callers as f64).ln() + (1.0 + 5.0_f64).ln());
         let core_bonus = if is_core_violation { 0.35 } else { 0.0 };
-        let risk = (0.55 * depth_term + 0.45 * blast_term + core_bonus) * max_eff_w;
+        let di_mult = if severity == LeakSeverity::Warning {
+            0.65
+        } else {
+            1.0
+        };
+        let risk = (0.55 * depth_term + 0.45 * blast_term + core_bonus) * max_eff_w * di_mult;
         let score = ((100.0 * (risk / (risk + 0.30))) * 10.0).round() / 10.0;
 
         let kind_list = effect_kinds
@@ -241,7 +282,12 @@ pub fn analyze_call_graph(
             .join(", ");
         let primary_kind = effect_kinds[0];
         let injection_hint = build_hoist_guidance(node, d, &example_chain, primary_kind);
-        let reason = if is_core_violation {
+        let reason = if severity == LeakSeverity::Warning {
+            format!(
+                "Injected I/O (DI warning): `{}` calls injected {} handle(s) at depth {} (taints {} pure caller(s)). Better than ambient globals, but threading I/O clients deep couples logic to I/O lifecycle.",
+                node.name, kind_list, d, tainted_callers
+            )
+        } else if is_core_violation {
             format!(
                 "Core boundary violation: `{}` accesses {} directly inside a functional-core module (depth {}, taints {} pure caller(s)).",
                 node.name, kind_list, d, tainted_callers
@@ -260,7 +306,8 @@ pub fn analyze_call_graph(
             function: node.name.clone(),
             start_line: node.start_line,
             end_line: node.end_line,
-            role: node.role,
+            role: eff_role,
+            severity,
             depth: d,
             tainted_callers,
             tainted_sample,
@@ -310,6 +357,7 @@ pub fn analyze_call_graph(
             core_purity_pct,
             deep_leaks: leaks.len(),
             core_violations,
+            di_warnings,
             effects_by_kind,
         },
         leaks,
@@ -548,14 +596,148 @@ def read_static_lookup():
 
         let res = analyze_call_graph(&nodes, 4, 2);
         let sa = res.leaks.iter().find(|l| l.function == "save_discount").expect("SQLAlchemy leak");
+        assert_eq!(sa.severity, LeakSeverity::Warning, "passed-in `session` param should be a DI warning");
         assert!(sa.injection_hint.contains("Push WRITE up"));
         assert!(sa.injection_hint.contains("handle_order"));
 
         let ts = res.leaks.iter().find(|l| l.function == "loadConfig").expect("Node/TS pool.query leak");
+        assert_eq!(ts.severity, LeakSeverity::Error, "ambient module `pool.query` should be an error");
         assert!(ts.injection_hint.contains("Push READ up"));
         assert!(ts.injection_hint.contains("runSync"));
 
         assert!(res.leaks.iter().all(|l| l.file != "src/domain/adapter.ts"), "deep-state:shell should override core");
         assert!(res.leaks.iter().all(|l| l.function != "read_static_lookup"), "function-level deep-state-ignore should suppress");
+    }
+
+    #[test]
+    fn test_fastapi_di_warning_closures_partials_and_stack_catalogs() {
+        // 1. FastAPI route + Depends(get_db) + injected session DI warning vs ambient boto3/Redis leak
+        let fastapi_py = r#"
+def get_db():
+    return SessionLocal()
+
+@router.post("/orders")
+async def create_order(order_id: str, db: Session = Depends(get_db)):
+    return orchestrate_order(order_id, db)
+
+def orchestrate_order(order_id, db):
+    apply_loyalty(order_id, db)
+    return enrich_from_aws(order_id)
+
+def apply_loyalty(order_id, db):
+    db.execute("UPDATE orders SET tier = 'gold'")
+
+def enrich_from_aws(order_id):
+    client = boto3.client("s3")
+    redis_client.setex(f"ord:{order_id}", 60, "1")
+    return client.get_object(Bucket="prod", Key=order_id)
+"#;
+        // 2. Python partial + df.apply + bound partial(s3.get_object, ...)
+        let partials_py = r#"
+def run_batch(df):
+    return transform_batch(df)
+
+def transform_batch(df):
+    fn = functools.partial(fetch_remote_feature, env="prod")
+    return df["id"].apply(fn)
+
+def fetch_remote_feature(row_id, env="prod"):
+    loader = functools.partial(s3.get_object, Bucket=env)
+    return loader(Key=row_id)
+"#;
+        // 3. Express anonymous route handler + Drizzle / Mongoose / Redis / AWS SDK v3 + .map(fn) + .bind
+        let node_ts = r#"
+app.post("/invoices", async (req, res) => {
+    return buildInvoices(req.body.ids);
+});
+
+function buildInvoices(ids) {
+    return Promise.all(ids.map(hydrateInvoice));
+}
+
+async function hydrateInvoice(id) {
+    const doc = await InvoiceModel.findById(id);
+    await redis.setex(`inv:${id}`, 300, "ok");
+    await s3Client.send(new PutObjectCommand({ Bucket: "b", Key: id }));
+    const boundQuery = pool.query.bind(pool);
+    return boundQuery("SELECT 1", [doc]);
+}
+"#;
+        // 4. Elixir capture `&fetch_account/1` and `&Repo.get/2`
+        let elixir_ex = r#"
+defmodule Billing do
+  def run_cycle(ids), do: process_ids(ids)
+  def process_ids(ids), do: Enum.map(ids, &fetch_account/1)
+  def fetch_account(id) do
+    getter = &Repo.get/2
+    getter.(Account, id)
+  end
+end
+"#;
+
+        let mut nodes = extract_file_functions("app/orders_api.py", fastapi_py, LayerRole::Neutral);
+        nodes.extend(extract_file_functions("pipelines/batch.py", partials_py, LayerRole::Neutral));
+        nodes.extend(extract_file_functions("src/invoices.ts", node_ts, LayerRole::Neutral));
+        nodes.extend(extract_file_functions("lib/billing.ex", elixir_ex, LayerRole::Neutral));
+
+        let res = analyze_call_graph(&nodes, 4, 2);
+
+        // FastAPI `get_db` is a Depends() provider -> promoted to shell, NOT flagged!
+        assert!(
+            res.leaks.iter().all(|l| l.function != "get_db"),
+            "Depends(get_db) provider should be treated as shell boundary"
+        );
+        // `apply_loyalty` uses parameter `db` at depth 2 -> DI Warning
+        let loyalty = res
+            .leaks
+            .iter()
+            .find(|l| l.function == "apply_loyalty")
+            .expect("apply_loyalty DI warning");
+        assert_eq!(loyalty.severity, LeakSeverity::Warning);
+        assert_eq!(loyalty.depth, 2);
+
+        // `enrich_from_aws` uses ambient boto3 + redis_client.setex at depth 2 -> Error (Network + Db)
+        let aws = res
+            .leaks
+            .iter()
+            .find(|l| l.function == "enrich_from_aws")
+            .expect("enrich_from_aws ambient leak");
+        assert_eq!(aws.severity, LeakSeverity::Error);
+        assert!(aws.effect_kinds.contains(&EffectKind::Network));
+        assert!(aws.effect_kinds.contains(&EffectKind::Db));
+
+        // `fetch_remote_feature` linked through `functools.partial(...)` at depth 2 + catches bound `partial(s3.get_object, ...)`
+        let partial_leak = res
+            .leaks
+            .iter()
+            .find(|l| l.function == "fetch_remote_feature")
+            .expect("partial-linked fetch_remote_feature leak");
+        assert_eq!(partial_leak.depth, 2);
+        assert!(partial_leak.effect_kinds.contains(&EffectKind::Network));
+
+        // Express `app.post("/invoices", ...)` -> `buildInvoices` -> `.map(hydrateInvoice)` reaches depth 2!
+        let inv = res
+            .leaks
+            .iter()
+            .find(|l| l.function == "hydrateInvoice")
+            .expect("Express + .map() linked hydrateInvoice leak");
+        assert_eq!(inv.depth, 2);
+        assert!(inv.effect_kinds.contains(&EffectKind::Db));
+        assert!(inv.effect_kinds.contains(&EffectKind::Network));
+        assert!(
+            inv.effects
+                .iter()
+                .any(|e| e.expr.contains("PutObjectCommand") && e.direction == EffectDirection::Write),
+            "AWS SDK v3 PutObjectCommand should be classified as Write"
+        );
+
+        // Elixir `&fetch_account/1` capture links `process_ids -> fetch_account` (depth 2) + catches `&Repo.get/2`
+        let ex_leak = res
+            .leaks
+            .iter()
+            .find(|l| l.function == "Billing.fetch_account/1")
+            .expect("Elixir capture-linked fetch_account leak");
+        assert_eq!(ex_leak.depth, 2);
+        assert!(ex_leak.effect_kinds.contains(&EffectKind::Db));
     }
 }

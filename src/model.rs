@@ -73,10 +73,19 @@ pub enum EffectDirection {
     Write,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeakSeverity {
+    Error,
+    Warning,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectHit {
     pub kind: EffectKind,
     pub direction: EffectDirection,
+    #[serde(default)]
+    pub injected: bool,
     pub line: usize,
     pub expr: String,
 }
@@ -91,6 +100,7 @@ pub struct FnNode {
     pub start_line: usize,
     pub end_line: usize,
     pub role: LayerRole,
+    pub di_providers: Vec<String>,
     pub direct_effects: Vec<EffectHit>,
     pub raw_calls: Vec<String>,
 }
@@ -104,6 +114,7 @@ pub struct DeepLeak {
     pub start_line: usize,
     pub end_line: usize,
     pub role: LayerRole,
+    pub severity: LeakSeverity,
     pub depth: usize,
     pub tainted_callers: usize,
     pub tainted_sample: Vec<String>,
@@ -147,6 +158,7 @@ pub struct ScanSummary {
     pub core_purity_pct: f64,
     pub deep_leaks: usize,
     pub core_violations: usize,
+    pub di_warnings: usize,
     pub effects_by_kind: EffectCounts,
 }
 

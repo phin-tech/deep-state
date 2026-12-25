@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::model::{LayerRole, ScanResult};
+use crate::model::{LayerRole, LeakSeverity, ScanResult};
 
 pub const ISSUE_MARKER: &str = "<!-- deep-state-report -->";
 
@@ -42,10 +42,14 @@ pub fn render_table(scan: &ScanResult, top: usize) -> String {
     let _ = writeln!(out, "{}", "-".repeat(92));
 
     for l in shown {
-        let role_tag = match l.role {
-            LayerRole::Core => "🔴 CORE",
-            LayerRole::Neutral => "🟠 DEEP",
-            LayerRole::Shell => "🔵 SHELL",
+        let role_tag = if l.severity == LeakSeverity::Warning {
+            "🟡 DI"
+        } else {
+            match l.role {
+                LayerRole::Core => "🔴 CORE",
+                LayerRole::Neutral => "🟠 DEEP",
+                LayerRole::Shell => "🔵 SHELL",
+            }
         };
         let effs = l
             .effect_kinds
@@ -80,9 +84,10 @@ pub fn render_table(scan: &ScanResult, top: usize) -> String {
 
     let _ = writeln!(
         out,
-        "\nSummary: {} deep leak(s) ({} core violations) · env:{} clock:{} db:{} net:{} fs:{} exec:{} rand:{} global:{}",
+        "\nSummary: {} deep leak(s) ({} core violations, {} DI warnings) · env:{} clock:{} db:{} net:{} fs:{} exec:{} rand:{} global:{}",
         s.deep_leaks,
         s.core_violations,
+        s.di_warnings,
         s.effects_by_kind.env,
         s.effects_by_kind.clock,
         s.effects_by_kind.db,
@@ -102,12 +107,13 @@ pub fn render_markdown(scan: &ScanResult, top: usize) -> String {
     let _ = writeln!(out, "# 🕵️ Deep State Report — `{}`\n", scan.meta.repo);
     let _ = writeln!(
         out,
-        "> Branch: `{}` · Commit: `{}` · Core Purity: **{:.1}%** · Deep Leaks: **{}** ({} core violations) · Transitively Tainted Functions: **{}**\n",
+        "> Branch: `{}` · Commit: `{}` · Core Purity: **{:.1}%** · Findings: **{}** ({} core violations, {} DI warnings) · Transitively Tainted Functions: **{}**\n",
         scan.meta.branch,
         scan.meta.commit,
         s.core_purity_pct,
         s.deep_leaks,
         s.core_violations,
+        s.di_warnings,
         s.transitively_tainted_functions
     );
     let _ = writeln!(
@@ -127,10 +133,14 @@ pub fn render_markdown(scan: &ScanResult, top: usize) -> String {
     );
     let _ = writeln!(out, "| :--- | ---: | ---: | ---: | :--- | :--- | :--- |");
     for l in shown {
-        let layer = match l.role {
-            LayerRole::Core => "🔴 Core",
-            LayerRole::Neutral => "🟠 Deep",
-            LayerRole::Shell => "🔵 Shell",
+        let layer = if l.severity == LeakSeverity::Warning {
+            "🟡 DI Warn"
+        } else {
+            match l.role {
+                LayerRole::Core => "🔴 Core",
+                LayerRole::Neutral => "🟠 Deep",
+                LayerRole::Shell => "🔵 Shell",
+            }
         };
         let effs = l
             .effect_kinds
