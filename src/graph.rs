@@ -379,4 +379,78 @@ func main() {
         let res = analyze_call_graph(&nodes, 1, 2);
         assert!(res.leaks.is_empty(), "shell I/O at depth 0 should not be flagged");
     }
+
+    #[test]
+    fn test_python_ds_pipeline_and_import_time_leaks() {
+        let pipeline = r#"
+def run_daily_training():
+    return build_feature_matrix()
+
+def build_feature_matrix():
+    return encode_cohort()
+
+def encode_cohort():
+    ref = pd.read_parquet("s3://bucket/ref.parquet")
+    noise = np.random.randn(len(ref))
+    mlflow.log_metric("rows", len(ref))
+    return ref, noise
+"#;
+        let feature_mod = r#"
+MODEL = joblib.load("prod_model.pkl")
+
+def score_customer(x):
+    return MODEL.predict(x)
+
+if __name__ == "__main__":
+    df = pd.read_csv("local.csv")
+"#;
+        let nb_json = r#"{
+  "cells": [
+    {
+      "cell_type": "code",
+      "source": [
+        "%matplotlib inline\n",
+        "df = pd.read_csv('train.csv')\n",
+        "def run_exp():\n",
+        "    return prep(df)\n",
+        "def prep(d):\n",
+        "    return lookup_rates(d)\n",
+        "def lookup_rates(d):\n",
+        "    return pd.read_sql('SELECT * FROM rates', conn)\n"
+      ]
+    }
+  ]
+}"#;
+        let mut nodes = extract_file_functions("pipelines/churn.py", pipeline, LayerRole::Neutral);
+        nodes.extend(extract_file_functions("features/scoring.py", feature_mod, LayerRole::Core));
+        nodes.extend(extract_file_functions("notebooks/explore.ipynb", nb_json, LayerRole::Neutral));
+
+        let res = analyze_call_graph(&nodes, 3, 2);
+
+        // 1. Buried DS effects in encode_cohort (depth 2): fs (read_parquet), random (np.random), network (mlflow)
+        let cohort = res.leaks.iter().find(|l| l.function == "encode_cohort").expect("encode_cohort leak");
+        assert_eq!(cohort.depth, 2);
+        assert_eq!(cohort.tainted_callers, 2);
+        assert!(cohort.effect_kinds.contains(&EffectKind::Fs));
+        assert!(cohort.effect_kinds.contains(&EffectKind::Random));
+        assert!(cohort.effect_kinds.contains(&EffectKind::Network));
+
+        // 2. Import-time `MODEL = joblib.load(...)` flagged in features/scoring.py, while `__main__` read_csv is ignored!
+        let mod_leak = res
+            .leaks
+            .iter()
+            .find(|l| l.file == "features/scoring.py" && l.function.starts_with("<module>"))
+            .expect("import-time leak");
+        assert_eq!(mod_leak.role, LayerRole::Core);
+        assert_eq!(mod_leak.effects.len(), 1, "should ignore __main__ read_csv: {:?}", mod_leak.effects);
+
+        // 3. Jupyter notebook buried `pd.read_sql` at depth 2 inside `lookup_rates` (top-level read_csv NOT flagged!)
+        let nb_leak = res
+            .leaks
+            .iter()
+            .find(|l| l.file == "notebooks/explore.ipynb" && l.function == "lookup_rates")
+            .expect("notebook buried SQL leak");
+        assert_eq!(nb_leak.depth, 2);
+        assert!(nb_leak.effect_kinds.contains(&EffectKind::Db));
+    }
 }

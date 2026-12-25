@@ -25,7 +25,7 @@ impl LangKind {
         let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "go" => Some(Self::Go),
-            "py" | "pyi" => Some(Self::Python),
+            "py" | "pyi" | "ipynb" => Some(Self::Python),
             "ts" | "mts" | "cts" => Some(Self::TypeScript),
             "tsx" => Some(Self::Tsx),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
@@ -127,6 +127,18 @@ fn is_generated(src: &str) -> bool {
 }
 
 pub fn extract_file_functions(rel: &str, src: &str, role: LayerRole) -> Vec<FnNode> {
+    let is_notebook = rel.to_ascii_lowercase().ends_with(".ipynb");
+    let effective_src: String;
+    let code = if is_notebook {
+        let Some(nb_py) = extract_ipynb_python(src) else {
+            return Vec::new();
+        };
+        effective_src = nb_py;
+        effective_src.as_str()
+    } else {
+        src
+    };
+
     let Some(lang) = LangKind::from_path(rel) else {
         return Vec::new();
     };
@@ -134,14 +146,122 @@ pub fn extract_file_functions(rel: &str, src: &str, role: LayerRole) -> Vec<FnNo
     if parser.set_language(&lang.ts_lang()).is_err() {
         return Vec::new();
     }
-    let Some(tree) = parser.parse(src, None) else {
+    let Some(tree) = parser.parse(code, None) else {
         return Vec::new();
     };
-    let bytes = src.as_bytes();
-    let lines: Vec<&str> = src.lines().collect();
+    let bytes = code.as_bytes();
+    let lines: Vec<&str> = code.lines().collect();
     let mut out = Vec::new();
     collect_fns(tree.root_node(), bytes, &lines, rel, lang, role, None, &mut out);
+
+    // For Python modules (not notebooks or shell scripts), also detect import-time top-level
+    // side effects (e.g. `MODEL = joblib.load(...)`, `DF = pd.read_parquet(...)`), skipping
+    // `if __name__ == "__main__":` blocks.
+    if lang == LangKind::Python
+        && !is_notebook
+        && role != LayerRole::Shell
+        && let Some(mod_node) = extract_python_module_effects(tree.root_node(), bytes, &lines, rel)
+    {
+        out.push(mod_node);
+    }
     out
+}
+
+fn extract_ipynb_python(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let cells = v.get("cells")?.as_array()?;
+    let mut out = String::new();
+    for (idx, cell) in cells.iter().enumerate() {
+        if cell.get("cell_type").and_then(|c| c.as_str()) != Some("code") {
+            continue;
+        }
+        out.push_str(&format!("# %% cell {}\n", idx + 1));
+        if let Some(arr) = cell.get("source").and_then(|s| s.as_array()) {
+            for line in arr {
+                if let Some(s) = line.as_str() {
+                    // Strip IPython magics (`%matplotlib`, `!pip`) so tree-sitter parses cleanly
+                    let trimmed = s.trim_start();
+                    if trimmed.starts_with('%') || trimmed.starts_with('!') {
+                        out.push_str("# magic\n");
+                    } else {
+                        out.push_str(s);
+                        if !s.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                }
+            }
+        } else if let Some(s) = cell.get("source").and_then(|s| s.as_str()) {
+            for line in s.lines() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with('%') || trimmed.starts_with('!') {
+                    out.push_str("# magic\n");
+                } else {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+        out.push('\n');
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn extract_python_module_effects(
+    root: Node,
+    source: &[u8],
+    lines: &[&str],
+    rel: &str,
+) -> Option<FnNode> {
+    let mut effects = Vec::new();
+    let mut seen_effects = HashSet::new();
+    let mut raw_calls = Vec::new();
+    let mut seen_calls = HashSet::new();
+
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if matches!(child.kind(), "function_definition" | "class_definition" | "decorated_definition") {
+            continue;
+        }
+        // Skip `if __name__ == "__main__":` entrypoint blocks
+        if child.kind() == "if_statement"
+            && child
+                .utf8_text(source)
+                .map(|t| t.contains("__name__") && t.contains("__main__"))
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        walk_body(
+            child,
+            source,
+            lines,
+            LangKind::Python,
+            &mut effects,
+            &mut seen_effects,
+            &mut raw_calls,
+            &mut seen_calls,
+        );
+    }
+
+    if effects.is_empty() {
+        return None;
+    }
+    let start_line = effects.iter().map(|e| e.line).min().unwrap_or(1);
+    let end_line = effects.iter().map(|e| e.line).max().unwrap_or(start_line);
+    Some(FnNode {
+        id: format!("{rel}::<module>@{start_line}"),
+        file: rel.to_string(),
+        language: "python".to_string(),
+        name: "<module> (import-time)".to_string(),
+        short_name: "<module>".to_string(),
+        start_line,
+        end_line,
+        // Import-time side effects in non-shell Python modules are treated as core violations
+        role: LayerRole::Core,
+        direct_effects: effects,
+        raw_calls,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,9 +452,26 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
     let h = head.trim();
     match lang {
         LangKind::Python => {
-            if matches!(h, "os.getenv" | "os.environ.get" | "os.environ.pop") {
+            // Env & Pipeline Ambient Config (os.environ, dotenv, Airflow/Prefect Variables & Secrets)
+            if matches!(
+                h,
+                "os.getenv"
+                    | "os.environ.get"
+                    | "os.environ.pop"
+                    | "load_dotenv"
+                    | "dotenv.load_dotenv"
+                    | "Variable.get"
+                    | "Secret.load"
+                    | "BaseHook.get_connection"
+                    | "get_current_context"
+                    | "get_run_context"
+            ) || h.ends_with(".xcom_pull")
+                || h.ends_with(".xcom_push")
+            {
                 return Some(EffectKind::Env);
             }
+
+            // Clock / Wall-Time
             if matches!(
                 h,
                 "datetime.now"
@@ -346,41 +483,214 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                     | "time.time"
                     | "time.monotonic"
                     | "time.perf_counter"
+                    | "pd.Timestamp.now"
+                    | "pd.Timestamp.utcnow"
+                    | "pd.Timestamp.today"
+                    | "pandas.Timestamp.now"
             ) {
                 return Some(EffectKind::Clock);
             }
-            if h.starts_with("random.") || h == "uuid.uuid4" || h == "uuid4" || h.starts_with("secrets.") {
+
+            // Global / Ambient RNG (stdlib, NumPy global RNG, PyTorch global RNG, TensorFlow, Faker)
+            if h.starts_with("random.")
+                || h.starts_with("np.random.")
+                || h.starts_with("numpy.random.")
+                || matches!(
+                    h,
+                    "uuid.uuid4"
+                        | "uuid4"
+                        | "torch.rand"
+                        | "torch.randn"
+                        | "torch.randint"
+                        | "torch.randperm"
+                        | "torch.manual_seed"
+                        | "torch.cuda.manual_seed"
+                        | "Faker"
+                )
+                || h.starts_with("secrets.")
+                || h.starts_with("tf.random.")
+            {
                 return Some(EffectKind::Random);
             }
+
+            // Warehouses, Lakehouses, Spark, DuckDB, SQL & Feature Stores (check before generic FS)
+            if matches!(
+                h,
+                "pd.read_sql"
+                    | "pd.read_sql_query"
+                    | "pd.read_sql_table"
+                    | "pandas.read_sql"
+                    | "pandas.read_sql_query"
+                    | "pl.read_database"
+                    | "pl.read_database_uri"
+                    | "polars.read_database"
+                    | "duckdb.connect"
+                    | "duckdb.sql"
+                    | "duckdb.query"
+                    | "sqlite3.connect"
+                    | "psycopg.connect"
+                    | "psycopg2.connect"
+                    | "pymysql.connect"
+                    | "pyodbc.connect"
+                    | "create_engine"
+                    | "sqlalchemy.create_engine"
+                    | "snowflake.connector.connect"
+                    | "bigquery.Client"
+                    | "redshift_connector.connect"
+                    | "clickhouse_connect.get_client"
+                    | "databricks.sql.connect"
+                    | "redis.Redis"
+                    | "redis.from_url"
+                    | "FeatureStore"
+                    | "spark.sql"
+                    | "spark.table"
+            ) || h.ends_with(".to_sql")
+                || h.ends_with(".execute")
+                || h.ends_with(".executemany")
+                || h.ends_with(".commit")
+                || h.ends_with(".saveAsTable")
+                || h.starts_with("spark.read.")
+                || h.starts_with("SparkSession.builder")
+                || h.starts_with("feast.")
+                || h.contains(".objects.")
+            {
+                return Some(EffectKind::Db);
+            }
+
+            // Filesystem & DS Data/Model Serialization I/O (Pandas, Polars, PyArrow, Dask, NumPy, Pickle, Joblib, Torch, HDF5, Zarr, Matplotlib)
             if h == "open"
+                || matches!(
+                    h,
+                    "pd.read_csv"
+                        | "pd.read_parquet"
+                        | "pd.read_excel"
+                        | "pd.read_json"
+                        | "pd.read_feather"
+                        | "pd.read_pickle"
+                        | "pd.read_hdf"
+                        | "pd.read_orc"
+                        | "pd.read_table"
+                        | "pd.read_fwf"
+                        | "pandas.read_csv"
+                        | "pandas.read_parquet"
+                        | "pandas.read_excel"
+                        | "pl.read_csv"
+                        | "pl.read_parquet"
+                        | "pl.read_ndjson"
+                        | "pl.read_ipc"
+                        | "pl.read_excel"
+                        | "pl.scan_csv"
+                        | "pl.scan_parquet"
+                        | "pl.scan_ipc"
+                        | "pl.scan_ndjson"
+                        | "pl.scan_delta"
+                        | "pl.scan_iceberg"
+                        | "polars.read_parquet"
+                        | "polars.scan_parquet"
+                        | "pq.read_table"
+                        | "pq.write_table"
+                        | "dd.read_csv"
+                        | "dd.read_parquet"
+                        | "duckdb.read_parquet"
+                        | "duckdb.read_csv"
+                        | "np.load"
+                        | "np.save"
+                        | "np.savez"
+                        | "np.savez_compressed"
+                        | "np.loadtxt"
+                        | "np.savetxt"
+                        | "np.genfromtxt"
+                        | "pickle.load"
+                        | "pickle.dump"
+                        | "cloudpickle.load"
+                        | "cloudpickle.dump"
+                        | "dill.load"
+                        | "dill.dump"
+                        | "joblib.load"
+                        | "joblib.dump"
+                        | "torch.load"
+                        | "torch.save"
+                        | "h5py.File"
+                        | "zarr.open"
+                        | "fsspec.open"
+                        | "smart_open.open"
+                        | "plt.savefig"
+                )
                 || h.ends_with(".read_text")
                 || h.ends_with(".write_text")
                 || h.ends_with(".read_bytes")
                 || h.ends_with(".write_bytes")
+                || h.ends_with(".to_csv")
+                || h.ends_with(".to_parquet")
+                || h.ends_with(".to_excel")
+                || h.ends_with(".to_feather")
+                || h.ends_with(".to_pickle")
+                || h.ends_with(".to_hdf")
+                || h.ends_with(".write_csv")
+                || h.ends_with(".write_parquet")
+                || h.ends_with(".write_ipc")
+                || h.ends_with(".sink_parquet")
+                || h.ends_with(".sink_csv")
                 || h.starts_with("os.remove")
                 || h.starts_with("os.unlink")
                 || h.starts_with("os.makedirs")
                 || h.starts_with("shutil.")
+                || h.starts_with("pyarrow.parquet.")
             {
                 return Some(EffectKind::Fs);
             }
+
+            // Network, Cloud Storage SDKs, MLOps Trackers & Model Hubs
             if h.starts_with("requests.")
                 || h.starts_with("httpx.")
                 || h.starts_with("urllib.request.")
                 || h.starts_with("aiohttp.")
+                || h.starts_with("boto3.")
+                || h.starts_with("s3.")
+                || h.starts_with("s3fs.")
+                || h.starts_with("gcsfs.")
+                || h.starts_with("mlflow.")
+                || h.starts_with("wandb.")
+                || h.starts_with("neptune.")
+                || h.starts_with("datasets.load_dataset")
+                || matches!(
+                    h,
+                    "storage.Client"
+                        | "BlobServiceClient"
+                        | "hf_hub_download"
+                        | "snapshot_download"
+                        | "load_dataset"
+                )
+                || h.ends_with(".from_pretrained")
+                || h.ends_with(".download_file")
+                || h.ends_with(".upload_file")
+                || h.ends_with(".get_object")
+                || h.ends_with(".put_object")
             {
                 return Some(EffectKind::Network);
             }
+
+            // Subprocess Execution
             if h.starts_with("subprocess.") || h == "os.system" || h == "os.popen" {
                 return Some(EffectKind::Exec);
             }
-            if h.ends_with(".execute")
-                || h.ends_with(".executemany")
-                || h.ends_with(".commit")
-                || h.ends_with(".query")
-                || h.contains(".objects.")
-            {
-                return Some(EffectKind::Db);
+
+            // Global Process / Framework Mutation State
+            if matches!(
+                h,
+                "os.chdir"
+                    | "sys.path.append"
+                    | "sys.path.insert"
+                    | "pd.set_option"
+                    | "pandas.set_option"
+                    | "np.set_printoptions"
+                    | "torch.set_default_device"
+                    | "torch.set_num_threads"
+                    | "warnings.filterwarnings"
+                    | "matplotlib.use"
+                    | "plt.show"
+            ) {
+                return Some(EffectKind::GlobalState);
             }
             None
         }

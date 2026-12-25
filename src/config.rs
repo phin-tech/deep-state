@@ -49,6 +49,7 @@ impl Default for Config {
                 "**/models/**".into(),
                 "**/model.*".into(),
                 "**/score.*".into(),
+                "**/scoring/**".into(),
                 "**/calc*/**".into(),
                 "**/pricing/**".into(),
                 "**/billing/**".into(),
@@ -58,6 +59,10 @@ impl Default for Config {
                 "**/codec.*".into(),
                 "**/validator.*".into(),
                 "**/sanitize.*".into(),
+                "**/features/**".into(),
+                "**/transforms/**".into(),
+                "**/preprocessing/**".into(),
+                "**/metrics/**".into(),
             ],
             exclude: vec![
                 "**/vendor/**".into(),
@@ -160,6 +165,7 @@ pub fn is_supported_source(rel: &str) -> bool {
         ext.as_str(),
         "go" | "py"
             | "pyi"
+            | "ipynb"
             | "ts"
             | "tsx"
             | "mts"
