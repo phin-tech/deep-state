@@ -1,0 +1,49 @@
+name: Code Health Trio Dashboard
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 9 * * 1" # Every Monday at 09:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Update deep-state Architectural Purity Issue (self)
+        uses: ./
+        with:
+          issue: "true"
+
+      - name: Update Hot Potato Dashboard Issue & Build HTML
+        uses: phin-tech/hot-potato@main
+        with:
+          mode: dashboard
+
+      - name: Update eww-gross Code Hygiene Issue
+        uses: phin-tech/eww-gross@main
+        with:
+          builtin-only: "true"
+          issue: "true"
+
+      - name: Upload HTML Dashboards & JSON Reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-health-dashboards
+          path: |
+            hot-potato-dashboard.html
+            hot-potato-report.json
+            eww-gross-report.html
+            eww-gross-report.json
+            deep-state-report.html
+            deep-state-report.json
