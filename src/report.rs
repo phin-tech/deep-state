@@ -279,40 +279,104 @@ pub fn render_boundaries_md(scan: &ScanResult, top: usize) -> String {
 }
 
 pub fn render_suggested_config(scan: &ScanResult) -> String {
-    let mut shell_dirs: BTreeSet<String> = BTreeSet::new();
-    let mut core_dirs: BTreeSet<String> = BTreeSet::new();
+    // Group direct files per directory and also track subtree roles so we NEVER emit
+    // overlapping parent/child `**` globs across `shell_paths` and `core_paths`.
+    use std::collections::BTreeMap;
 
+    #[derive(Default)]
+    struct DirRoles {
+        direct_shell: usize,
+        direct_core: usize,
+        direct_mixed: usize,
+        subtree_shell: usize,
+        subtree_core: usize,
+        subtree_mixed: usize,
+    }
+
+    let mut dirs: BTreeMap<String, DirRoles> = BTreeMap::new();
     for m in &scan.modules {
-        let dir = m
-            .file
-            .rsplit_once('/')
-            .map(|(d, _)| format!("{d}/**"))
-            .unwrap_or_else(|| m.file.clone());
-        match m.inferred_role {
-            InferredModuleRole::Shell | InferredModuleRole::IoAdapter => {
-                shell_dirs.insert(dir);
+        let Some((dir, _)) = m.file.rsplit_once('/') else {
+            continue;
+        };
+        let is_shell = matches!(
+            m.inferred_role,
+            InferredModuleRole::Shell | InferredModuleRole::IoAdapter
+        );
+        let is_core = m.inferred_role == InferredModuleRole::PureCore;
+
+        let e = dirs.entry(dir.to_string()).or_default();
+        if is_shell {
+            e.direct_shell += 1;
+        } else if is_core {
+            e.direct_core += 1;
+        } else {
+            e.direct_mixed += 1;
+        }
+
+        // Propagate counts to every ancestor directory
+        let mut cur = dir;
+        loop {
+            let ae = dirs.entry(cur.to_string()).or_default();
+            if is_shell {
+                ae.subtree_shell += 1;
+            } else if is_core {
+                ae.subtree_core += 1;
+            } else {
+                ae.subtree_mixed += 1;
             }
-            InferredModuleRole::PureCore => {
-                core_dirs.insert(dir);
+            match cur.rsplit_once('/') {
+                Some((parent, _)) => cur = parent,
+                None => break,
             }
-            InferredModuleRole::Mixed => {}
         }
     }
-    // Remove directories that appear in both so suggested globs stay unambiguous
-    let both: Vec<String> = shell_dirs.intersection(&core_dirs).cloned().collect();
-    for b in &both {
-        core_dirs.remove(b);
+
+    let mut shell_globs: BTreeSet<String> = BTreeSet::new();
+    let mut core_globs: BTreeSet<String> = BTreeSet::new();
+
+    for (dir, r) in &dirs {
+        // Pure-shell subtree (no core files anywhere beneath `dir`) -> safe to collapse to `dir/**`
+        if r.subtree_shell > 0 && r.subtree_core == 0 && r.subtree_mixed == 0 {
+            let covered_by_parent = shell_globs.iter().any(|g| {
+                g.strip_suffix("/**")
+                    .map(|p| dir.starts_with(&format!("{p}/")))
+                    .unwrap_or(false)
+            });
+            if !covered_by_parent {
+                shell_globs.insert(format!("{dir}/**"));
+            }
+            continue;
+        }
+        // Pure-core subtree (no shell/adapter/mixed files anywhere beneath `dir`) -> safe to collapse to `dir/**`
+        if r.subtree_core > 0 && r.subtree_shell == 0 && r.subtree_mixed == 0 {
+            let covered_by_parent = core_globs.iter().any(|g| {
+                g.strip_suffix("/**")
+                    .map(|p| dir.starts_with(&format!("{p}/")))
+                    .unwrap_or(false)
+            });
+            if !covered_by_parent {
+                core_globs.insert(format!("{dir}/**"));
+            }
+            continue;
+        }
+        // Mixed subtree: only emit non-recursive `dir/*` if ALL direct files in `dir` share one role
+        if r.direct_shell > 0 && r.direct_core == 0 && r.direct_mixed == 0 {
+            shell_globs.insert(format!("{dir}/*"));
+        } else if r.direct_core > 0 && r.direct_shell == 0 && r.direct_mixed == 0 {
+            core_globs.insert(format!("{dir}/*"));
+        }
     }
 
     let mut out = String::new();
     let _ = writeln!(out, "# Auto-inferred starter .deepstate.yaml for {}", scan.meta.repo);
+    let _ = writeln!(out, "# (Non-overlapping globs: `dir/**` = homogeneous subtree, `dir/*` = direct files only)");
     let _ = writeln!(out, "min_depth: {}", scan.meta.min_depth);
     let _ = writeln!(out, "shell_paths:");
-    for d in shell_dirs.iter().take(20) {
+    for d in shell_globs.iter().take(25) {
         let _ = writeln!(out, "  - \"{d}\"");
     }
     let _ = writeln!(out, "core_paths:");
-    for d in core_dirs.iter().take(20) {
+    for d in core_globs.iter().take(25) {
         let _ = writeln!(out, "  - \"{d}\"");
     }
     out

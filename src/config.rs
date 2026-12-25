@@ -38,10 +38,36 @@ impl Default for Config {
                 "**/adapters/**".into(),
                 "**/mcp*/**".into(),
                 "**/repo.*".into(),
+                "**/repositories/**".into(),
+                "**/*.repository.*".into(),
+                "**/*.repo.*".into(),
+                "**/dal/**".into(),
                 "**/store.*".into(),
+                "**/stores/**".into(),
+                "**/*_store.*".into(),
+                "**/*_stores/**".into(),
                 "**/storage.*".into(),
+                "**/storage/**".into(),
+                "**/infra/**".into(),
+                "**/plugins/**".into(),
+                "**/webhooks/**".into(),
+                "**/webhook*".into(),
+                "**/migrations/**".into(),
                 "**/git.*".into(),
                 "**/io.*".into(),
+                // Browser / frontend UI layers (fetch & localStorage are normal UI shell I/O)
+                "**/priv/static/**".into(),
+                "**/assets/js/**".into(),
+                "**/public/**".into(),
+                "**/static/**".into(),
+                "**/ui/**".into(),
+                "**/components/**".into(),
+                "**/hooks/**".into(),
+                "**/views/**".into(),
+                "**/pages/**".into(),
+                "**/frontend/**".into(),
+                "**/web/**".into(),
+                "**/browser-extension/**".into(),
             ],
             core_paths: vec![
                 "**/core/**".into(),
@@ -73,6 +99,9 @@ impl Default for Config {
                 "**/deps/**".into(),
                 "**/target/**".into(),
                 "**/.git/**".into(),
+                "**/mix.exs".into(),
+                "**/priv/repo/migrations/**".into(),
+                "**/priv/repo/seeds.exs".into(),
                 "**/*.pb.go".into(),
                 "**/*.min.js".into(),
                 "**/*.d.ts".into(),
@@ -94,10 +123,12 @@ impl CompiledPaths {
     }
 
     pub fn classify_role(&self, rel: &str) -> LayerRole {
-        if self.core.is_match(rel) {
-            LayerRole::Core
-        } else if self.shell.is_match(rel) {
+        // Explicit shell/adapter/UI paths take precedence over broad core globs
+        // (e.g. `packages/js/src/ui/core/stores/inbox.ts` or `server/priv/static/app.js`).
+        if self.shell.is_match(rel) {
             LayerRole::Shell
+        } else if self.core.is_match(rel) {
+            LayerRole::Core
         } else {
             LayerRole::Neutral
         }

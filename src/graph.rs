@@ -128,10 +128,14 @@ pub fn analyze_call_graph(
         }
     }
 
-    // BFS from shell / root entrypoints to compute shortest call depth + parent pointer for chain display
+    // BFS from shell / root entrypoints to compute shortest call depth + parent pointer,
+    // plus 0-1 BFS `module_depth` (cross-file hops only, so intra-file private helpers in
+    // Phoenix Contexts or service facades don't artificially inflate call depth).
     let mut depth: Vec<Option<usize>> = vec![None; n];
     let mut parent: Vec<Option<usize>> = vec![None; n];
     let mut q = VecDeque::new();
+    let mut mod_depth: Vec<Option<usize>> = vec![None; n];
+    let mut mq = VecDeque::new();
 
     for (i, node) in nodes.iter().enumerate() {
         let is_entry = node.role == LayerRole::Shell
@@ -141,6 +145,8 @@ pub fn analyze_call_graph(
         if is_entry {
             depth[i] = Some(0);
             q.push_back(i);
+            mod_depth[i] = Some(0);
+            mq.push_back(i);
         }
     }
 
@@ -151,6 +157,22 @@ pub fn analyze_call_graph(
                 depth[v] = Some(d + 1);
                 parent[v] = Some(u);
                 q.push_back(v);
+            }
+        }
+    }
+
+    while let Some(u) = mq.pop_front() {
+        let md = mod_depth[u].unwrap_or(0);
+        for &v in &outgoing[u] {
+            let w = usize::from(nodes[u].file != nodes[v].file);
+            let cand = md + w;
+            if mod_depth[v].map(|cur| cand < cur).unwrap_or(true) {
+                mod_depth[v] = Some(cand);
+                if w == 0 {
+                    mq.push_front(v);
+                } else {
+                    mq.push_back(v);
+                }
             }
         }
     }
@@ -172,6 +194,24 @@ pub fn analyze_call_graph(
             }
         }
     }
+
+    // Auto-infer module boundary roles first so we recognize thin I/O adapters and
+    // cross-file vs single-file pipelines cleanly.
+    let (modules, crossings) = infer_module_boundaries(
+        nodes,
+        &outgoing,
+        &incoming,
+        &is_tainted,
+        &is_di_provider,
+    );
+    let inferred_role_by_file: HashMap<&str, InferredModuleRole> = modules
+        .iter()
+        .map(|m| (m.file.as_str(), m.inferred_role))
+        .collect();
+    let file_inbound_modules: HashMap<&str, usize> = modules
+        .iter()
+        .map(|m| (m.file.as_str(), m.inbound_modules))
+        .collect();
 
     // Precompute per-file tainted node counts for exact `freed_modules` detection
     let mut file_tainted_count: HashMap<&str, usize> = HashMap::new();
@@ -196,13 +236,37 @@ pub fn analyze_call_graph(
         direct_impure_functions += 1;
 
         let d = depth[idx].unwrap_or(0);
+        let md = mod_depth[idx].unwrap_or(0);
         let eff_role = if is_di_provider[idx] {
             LayerRole::Shell
         } else {
             node.role
         };
+        let mod_role = inferred_role_by_file
+            .get(node.file.as_str())
+            .copied()
+            .unwrap_or(InferredModuleRole::Mixed);
+        let inbound_other_files = file_inbound_modules
+            .get(node.file.as_str())
+            .copied()
+            .unwrap_or(0);
+
+        // Skip thin I/O adapter modules (their job is wrapping DB/SDK; core -> adapter calls are
+        // surfaced in `crossings`) unless the file is explicitly configured as `Core`.
+        if eff_role != LayerRole::Core && mod_role == InferredModuleRole::IoAdapter {
+            continue;
+        }
+
         let is_core_violation = eff_role == LayerRole::Core;
-        let is_deep_leak = (eff_role != LayerRole::Shell && d >= min_depth) || is_core_violation;
+        // Require real cross-module depth >= min_depth when the file is called by other modules
+        // (avoids penalizing Phoenix Contexts / service facades for extracting private `defp` helpers).
+        // Standalone single-file scripts/notebooks (inbound_other_files == 0) still use function depth.
+        let crosses_depth = if inbound_other_files > 0 {
+            d >= min_depth && md >= min_depth
+        } else {
+            d >= min_depth
+        };
+        let is_deep_leak = (eff_role != LayerRole::Shell && crosses_depth) || is_core_violation;
 
         // Reverse BFS to find callers tainted by this node
         let mut visited_callers = HashSet::new();
@@ -226,8 +290,10 @@ pub fn analyze_call_graph(
             .collect();
         let tainted_callers = pure_tainted.len();
 
-        // Also flag neutral functions at depth 1 if they taint >= 3 otherwise-pure callers
-        let is_wide_taint = eff_role != LayerRole::Shell && d >= 1 && tainted_callers >= 3;
+        // Also flag neutral functions when they sit >= 2 module hops deep (or single-file depth >= 1) and taint >= 3 pure callers
+        let is_wide_taint = eff_role != LayerRole::Shell
+            && ((inbound_other_files > 0 && md >= 2) || (inbound_other_files == 0 && d >= 1))
+            && tainted_callers >= 3;
         if !is_deep_leak && !is_wide_taint {
             continue;
         }
@@ -371,14 +437,6 @@ pub fn analyze_call_graph(
         .filter(|(i, t)| **t && nodes[*i].direct_effects.is_empty())
         .count();
 
-    // Auto-infer module boundary roles from call-graph topology + direct-effect density
-    let (modules, crossings) = infer_module_boundaries(
-        nodes,
-        &outgoing,
-        &incoming,
-        &is_tainted,
-        &is_di_provider,
-    );
     let inferred_shell_files = modules
         .iter()
         .filter(|m| m.inferred_role == InferredModuleRole::Shell)
@@ -1051,20 +1109,34 @@ def price_order(order):
 def compute_subtotal(order):
     return sum(i.price for i in order.items)
 "#;
-        let tax_adapter_py = r#"
+        let discount_py = r#"
 def lookup_tax_rate(order):
+    return apply_promo_cap(order)
+
+def apply_promo_cap(order):
     return redis_client.get(f"tax:{order.state}")
 
+def pure_floor(x):
+    return max(0, x)
+
+def pure_ceil(x):
+    return min(100, x)
+"#;
+        let tax_adapter_py = r#"
 def write_tax_cache(state, rate):
     return redis_client.setex(f"tax:{state}", 3600, rate)
+
+def delete_tax_cache(state):
+    return redis_client.delete(f"tax:{state}")
 "#;
         let mut nodes = extract_file_functions("app/entry.py", entry_py, LayerRole::Neutral);
         nodes.extend(extract_file_functions("app/pricing.py", pricing_py, LayerRole::Neutral));
+        nodes.extend(extract_file_functions("app/discounts.py", discount_py, LayerRole::Neutral));
         nodes.extend(extract_file_functions("app/tax_store.py", tax_adapter_py, LayerRole::Neutral));
 
-        let res = analyze_call_graph(&nodes, 3, 2);
+        let res = analyze_call_graph(&nodes, 4, 2);
 
-        // `tax_store.py` has 2/2 direct impure functions -> auto-inferred as `IoAdapter`!
+        // `tax_store.py` has 2/2 direct impure functions -> auto-inferred as `IoAdapter` and NOT spammed as a leak!
         let tax_mod = res
             .modules
             .iter()
@@ -1072,27 +1144,67 @@ def write_tax_cache(state, rate):
             .expect("tax_store module");
         assert_eq!(tax_mod.inferred_role, InferredModuleRole::IoAdapter);
 
-        // `pricing.py` calls into `tax_store.py::lookup_tax_rate` -> detected as a boundary crossing!
-        assert!(
-            res.crossings
-                .iter()
-                .any(|c| c.from_file == "app/pricing.py" && c.to_file == "app/tax_store.py"),
-            "expected crossing pricing.py -> tax_store.py, got {:?}",
-            res.crossings
-        );
-
-        // Exact counterfactual: hoisting `lookup_tax_rate` frees BOTH `price_order` and `run_job` (2 callers)
+        // `discounts.py` is Mixed (2 pure + 1 direct impure + 1 tainted) at cross-module depth 2:
+        // hoisting `apply_promo_cap` frees 3 callers (`lookup_tax_rate`, `price_order`, `run_job`)
         // AND flips `app/pricing.py` into a 100% pure module!
         let leak = res
             .leaks
             .iter()
-            .find(|l| l.function == "lookup_tax_rate")
-            .expect("lookup_tax_rate leak");
-        assert_eq!(leak.freed_if_hoisted, 2);
+            .find(|l| l.function == "apply_promo_cap")
+            .expect("apply_promo_cap leak");
+        assert_eq!(leak.freed_if_hoisted, 3);
         assert!(
             leak.freed_modules.contains(&"app/pricing.py".to_string()),
-            "hoisting lookup_tax_rate should free app/pricing.py: {:?}",
+            "hoisting apply_promo_cap should free app/pricing.py: {:?}",
             leak.freed_modules
         );
+    }
+
+    #[test]
+    fn test_regression_fixes_charset_path_go_url_query_and_closure_tx() {
+        let py = r#"
+def outer(charset_path):
+    return inner(charset_path)
+def inner(charset_path):
+    return leaf(charset_path)
+def leaf(charset_path):
+    return charset_path.read_text(encoding="utf-8")
+"#;
+        let go_url = r#"
+package reg
+func outer(raw string) string { return mid(raw) }
+func mid(raw string) string { return parseDSN(raw) }
+func parseDSN(raw string) string {
+    parsed, _ := url.Parse(raw)
+    return parsed.Query().Get("tls")
+}
+"#;
+        let ts_tx = r#"
+export function run(db) { return mid(db); }
+function mid(db) { return save(db); }
+function save(db) {
+    return db.transaction((tx) => tx.delete(items));
+}
+"#;
+        let mut nodes = extract_file_functions("ml/ctc.py", py, LayerRole::Neutral);
+        nodes.extend(extract_file_functions("pkg/dsn.go", go_url, LayerRole::Neutral));
+        nodes.extend(extract_file_functions("src/tx.ts", ts_tx, LayerRole::Neutral));
+        let res = analyze_call_graph(&nodes, 3, 2);
+
+        // 1. `charset_path.read_text(...)` must be Read (not Write from "set_" inside "charset_")
+        let leaf = res.leaks.iter().find(|l| l.function == "leaf").expect("leaf leak");
+        assert_eq!(leaf.effects[0].direction, EffectDirection::Read);
+        assert_eq!(leaf.severity, LeakSeverity::Warning);
+
+        // 2. Go `parsed.Query()` must NOT be flagged as a SQL DB leak
+        assert!(
+            res.leaks.iter().all(|l| l.function != "parseDSN"),
+            "Go url.Parse().Query() should not be flagged as DB: {:?}",
+            res.leaks
+        );
+
+        // 3. TS `db.transaction((tx) => tx.delete(...))` should be DI Warning (both `db` and closure param `tx` injected)
+        let tx = res.leaks.iter().find(|l| l.function == "save").expect("save tx leak");
+        assert_eq!(tx.severity, LeakSeverity::Warning);
     }
 }

@@ -184,13 +184,15 @@ pub fn extract_file_functions(rel: &str, src: &str, role: LayerRole) -> Vec<FnNo
 
     // For non-shell Python / TS / JS modules (not notebooks), detect import-time top-level
     // side effects (e.g. `MODEL = joblib.load(...)`, `const pool = new Pool(...)`), skipping
-    // Python `if __name__ == "__main__":` blocks.
+    // Python `if __name__ == "__main__":` blocks and browser DOM scripts.
     if matches!(
         lang,
         LangKind::Python | LangKind::TypeScript | LangKind::Tsx | LangKind::JavaScript
     ) && !is_notebook
         && effective_role != LayerRole::Shell
-        && let Some(mod_node) = extract_module_effects(tree.root_node(), bytes, &lines, rel, lang)
+        && !is_browser_dom_script(code, lang)
+        && let Some(mod_node) =
+            extract_module_effects(tree.root_node(), bytes, &lines, rel, lang, effective_role)
     {
         out.push(mod_node);
     }
@@ -237,12 +239,27 @@ fn extract_ipynb_python(raw: &str) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+fn is_browser_dom_script(code: &str, lang: LangKind) -> bool {
+    if !matches!(
+        lang,
+        LangKind::TypeScript | LangKind::Tsx | LangKind::JavaScript
+    ) {
+        return false;
+    }
+    code.contains("document.addEventListener")
+        || code.contains("document.querySelector")
+        || code.contains("document.getElementById")
+        || code.contains("document.documentElement")
+        || code.contains("window.addEventListener")
+}
+
 fn extract_module_effects(
     root: Node,
     source: &[u8],
     lines: &[&str],
     rel: &str,
     lang: LangKind,
+    role: LayerRole,
 ) -> Option<FnNode> {
     let mut effects = Vec::new();
     let mut seen_effects = HashSet::new();
@@ -329,7 +346,7 @@ fn extract_module_effects(
         short_name: "<module>".to_string(),
         start_line,
         end_line,
-        role: LayerRole::Core,
+        role,
         di_providers: Vec::new(),
         direct_effects: effects,
         raw_calls,
@@ -501,6 +518,25 @@ fn walk_body(
         }
     }
 
+    // If entering an inner closure/lambda (e.g. `db.transaction((tx) => tx.delete(...))`),
+    // include the closure's own parameters so injected transaction handles count as DI.
+    let nested_params: Option<Vec<String>> = if matches!(
+        node.kind(),
+        "arrow_function" | "function_expression" | "lambda" | "closure_expression" | "func_literal"
+    ) {
+        let (inner, _) = extract_params_and_di(node, source, lang);
+        if inner.is_empty() {
+            None
+        } else {
+            let mut merged = params.to_vec();
+            merged.extend(inner);
+            Some(merged)
+        }
+    } else {
+        None
+    };
+    let child_params = nested_params.as_deref().unwrap_or(params);
+
     let mut cursor = node.walk();
     for ch in node.children(&mut cursor) {
         walk_body(
@@ -508,7 +544,7 @@ fn walk_body(
             source,
             lines,
             lang,
-            params,
+            child_params,
             local_aliases,
             effects,
             seen_effects,
@@ -903,39 +939,41 @@ fn infer_direction(head: &str, full: &str, kind: EffectKind) -> EffectDirection 
     ) {
         return EffectDirection::Write;
     }
-    if low.contains("write")
-        || low.contains("save")
-        || low.contains("dump")
-        || low.contains("insert")
-        || low.contains("update")
-        || low.contains("delete")
-        || low.contains("remove")
-        || low.contains("unlink")
-        || low.contains("mkdir")
-        || low.contains("commit")
-        || low.contains("flush")
-        || low.contains("rollback")
-        || low.contains("merge")
-        || low.contains("put_")
-        || low.contains("set_")
-        || low.contains("setenv")
-        || low.contains("setitem")
-        || low.contains("log_")
+    // Match write verbs against the method/function name (not receiver variable names like `charset_path`)
+    if method.contains("write")
+        || method.contains("save")
+        || method.contains("dump")
+        || method.contains("insert")
+        || method.contains("update")
+        || method.contains("delete")
+        || method.contains("remove")
+        || method.contains("unlink")
+        || method.contains("mkdir")
+        || method.contains("commit")
+        || method.contains("flush")
+        || method.contains("rollback")
+        || method.contains("merge")
+        || method.starts_with("put_")
+        || method.starts_with("set_")
+        || method.contains("setenv")
+        || method.contains("setitem")
+        || method.starts_with("log_")
         || low.contains("wandb.log")
-        || low.contains("upload")
-        || low.contains("post")
-        || low.contains("broadcast")
-        || low.contains("chdir")
-        || low.contains("push")
-        || low.contains(".to_")
-        || low.contains(".sink_")
-        || low.contains(".add")
-        || low.contains(".create")
-        || low.contains("savefig")
-        || low.contains("plt.show")
-        || low.contains("path.append")
-        || low.contains("path.insert")
-        || low.contains("filterwarnings")
+        || method.contains("upload")
+        || method.starts_with("post")
+        || method.contains("broadcast")
+        || method.contains("chdir")
+        || method.contains("push")
+        || method.starts_with("to_")
+        || method.starts_with("sink_")
+        || method == "add"
+        || method == "add_all"
+        || method.starts_with("create")
+        || method == "savefig"
+        || low == "plt.show"
+        || low.ends_with("path.append")
+        || low.ends_with("path.insert")
+        || method == "filterwarnings"
     {
         EffectDirection::Write
     } else {
@@ -1578,7 +1616,7 @@ fn match_effect_call(head: &str, full: &str, lang: LangKind) -> Option<EffectKin
                     | "redis.NewClusterClient"
                     | "redis.ParseURL"
                     | "dynamodb.NewFromConfig"
-            ) || h.ends_with(".Query")
+            ) || (h.ends_with(".Query") && !is_go_url_receiver(h))
                 || h.ends_with(".QueryRow")
                 || h.ends_with(".QueryContext")
                 || h.ends_with(".Exec")
@@ -1818,6 +1856,21 @@ fn elixir_has_body(node: Node, source: &[u8]) -> bool {
         }
     }
     false
+}
+
+fn is_go_url_receiver(head: &str) -> bool {
+    let recv = head
+        .strip_suffix(".Query")
+        .unwrap_or("")
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        recv.as_str(),
+        "u" | "url" | "uri" | "parsed" | "parsedurl" | "rawurl" | "location" | "endpoint" | "requrl"
+    ) || recv.ends_with("url")
+        || recv.ends_with("uri")
 }
 
 fn is_named_client_call(head: &str, clients: &[&str], methods: &[&str]) -> bool {
