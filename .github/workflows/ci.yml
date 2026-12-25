@@ -1,0 +1,28 @@
+name: CI & Self-Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test & Clippy
+        run: |
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+      - name: Self-Scan
+        run: |
+          cargo run --release -- scan --html deep-state-report.html --json deep-state-report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deep-state-report
+          path: |
+            deep-state-report.html
+            deep-state-report.json

@@ -1,0 +1,382 @@
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+use crate::model::{DeepLeak, EffectCounts, EffectKind, FnNode, LayerRole, ScanSummary};
+
+/// Names too generic to link unambiguously across different files.
+const AMBIGUOUS_NAMES: &[&str] = &[
+    "new", "default", "get", "set", "run", "call", "init", "start", "stop", "open", "close",
+    "read", "write", "load", "save", "parse", "format", "render", "update", "delete", "create",
+    "build", "handle", "process", "execute", "apply", "map", "filter", "to_string", "from",
+    "into", "clone", "fmt", "eq", "len", "is_empty", "push", "pop", "insert", "remove", "ok",
+    "err", "next", "log", "info", "warn", "error", "debug",
+];
+
+pub struct GraphAnalysis {
+    pub summary: ScanSummary,
+    pub leaks: Vec<DeepLeak>,
+}
+
+pub fn analyze_call_graph(
+    nodes: &[FnNode],
+    total_files: usize,
+    min_depth: usize,
+) -> GraphAnalysis {
+    let n = nodes.len();
+    let mut by_file_short: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut by_qualified: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_short: HashMap<&str, Vec<usize>> = HashMap::new();
+
+    for (i, node) in nodes.iter().enumerate() {
+        by_file_short
+            .entry((node.file.as_str(), node.short_name.as_str()))
+            .or_default()
+            .push(i);
+        by_qualified.entry(node.name.as_str()).or_default().push(i);
+        by_short
+            .entry(node.short_name.as_str())
+            .or_default()
+            .push(i);
+    }
+
+    let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (caller_idx, node) in nodes.iter().enumerate() {
+        let mut added = HashSet::new();
+        for raw in &node.raw_calls {
+            let short = raw
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(raw)
+                .trim();
+            if short.is_empty() || short == node.short_name {
+                continue;
+            }
+
+            // 1. Prefer same-file resolution
+            if let Some(cands) = by_file_short.get(&(node.file.as_str(), short)) {
+                for &callee_idx in cands {
+                    if callee_idx != caller_idx && added.insert(callee_idx) {
+                        outgoing[caller_idx].push(callee_idx);
+                        incoming[callee_idx].push(caller_idx);
+                    }
+                }
+                continue;
+            }
+
+            // 2. Qualified match across repo (e.g. `Publishing.publish` or `score::score_repo`)
+            let norm_qual = raw.replace("::", ".");
+            if raw.contains('.') || raw.contains("::") {
+                let tail2: String = norm_qual
+                    .rsplit('.')
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if let Some(cands) = by_qualified
+                    .get(raw.as_str())
+                    .or_else(|| by_qualified.get(tail2.as_str()))
+                    && cands.len() <= 3
+                {
+                    for &callee_idx in cands {
+                        if callee_idx != caller_idx && added.insert(callee_idx) {
+                            outgoing[caller_idx].push(callee_idx);
+                            incoming[callee_idx].push(caller_idx);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // 3. Unique non-ambiguous symbol match across repo
+            if !AMBIGUOUS_NAMES.contains(&short)
+                && short.len() >= 4
+                && let Some(cands) = by_short.get(short)
+                && cands.len() == 1
+            {
+                let callee_idx = cands[0];
+                if callee_idx != caller_idx && added.insert(callee_idx) {
+                    outgoing[caller_idx].push(callee_idx);
+                    incoming[callee_idx].push(caller_idx);
+                }
+            }
+        }
+    }
+
+    // BFS from shell / root entrypoints to compute shortest call depth + parent pointer for chain display
+    let mut depth: Vec<Option<usize>> = vec![None; n];
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut q = VecDeque::new();
+
+    for (i, node) in nodes.iter().enumerate() {
+        let is_entry = node.role == LayerRole::Shell
+            || incoming[i].is_empty()
+            || matches!(node.short_name.as_str(), "main" | "mount" | "handle_event" | "call");
+        if is_entry {
+            depth[i] = Some(0);
+            q.push_back(i);
+        }
+    }
+
+    while let Some(u) = q.pop_front() {
+        let d = depth[u].unwrap_or(0);
+        for &v in &outgoing[u] {
+            if depth[v].is_none() {
+                depth[v] = Some(d + 1);
+                parent[v] = Some(u);
+                q.push_back(v);
+            }
+        }
+    }
+
+    // Compute transitive purity: a function is tainted if it directly has effects or calls a tainted fn
+    let mut is_tainted = vec![false; n];
+    let mut rev_q = VecDeque::new();
+    for (i, node) in nodes.iter().enumerate() {
+        if !node.direct_effects.is_empty() {
+            is_tainted[i] = true;
+            rev_q.push_back(i);
+        }
+    }
+    while let Some(v) = rev_q.pop_front() {
+        for &u in &incoming[v] {
+            if !is_tainted[u] {
+                is_tainted[u] = true;
+                rev_q.push_back(u);
+            }
+        }
+    }
+
+    // For each direct effect source, compute blast radius (how many otherwise-pure callers it taints)
+    let mut leaks = Vec::new();
+    let mut effects_by_kind = EffectCounts::default();
+    let mut direct_impure_functions = 0usize;
+    let mut core_violations = 0usize;
+
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.direct_effects.is_empty() {
+            continue;
+        }
+        direct_impure_functions += 1;
+
+        let d = depth[idx].unwrap_or(0);
+        let is_core_violation = node.role == LayerRole::Core;
+        let is_deep_leak = (node.role != LayerRole::Shell && d >= min_depth) || is_core_violation;
+
+        // Reverse BFS to find callers tainted by this node
+        let mut visited_callers = HashSet::new();
+        let mut cq = VecDeque::new();
+        for &u in &incoming[idx] {
+            if visited_callers.insert(u) {
+                cq.push_back(u);
+            }
+        }
+        while let Some(u) = cq.pop_front() {
+            for &up in &incoming[u] {
+                if visited_callers.insert(up) {
+                    cq.push_back(up);
+                }
+            }
+        }
+        let pure_tainted: Vec<usize> = visited_callers
+            .iter()
+            .copied()
+            .filter(|&u| nodes[u].direct_effects.is_empty())
+            .collect();
+        let tainted_callers = pure_tainted.len();
+
+        // Also flag neutral functions at depth 1 if they taint >= 3 otherwise-pure callers
+        let is_wide_taint = node.role != LayerRole::Shell && d >= 1 && tainted_callers >= 3;
+        if !is_deep_leak && !is_wide_taint {
+            continue;
+        }
+
+        if is_core_violation {
+            core_violations += 1;
+        }
+
+        let kinds_set: BTreeSet<EffectKind> = node.direct_effects.iter().map(|e| e.kind).collect();
+        let effect_kinds: Vec<EffectKind> = kinds_set.into_iter().collect();
+        for &k in &effect_kinds {
+            match k {
+                EffectKind::Env => effects_by_kind.env += 1,
+                EffectKind::Clock => effects_by_kind.clock += 1,
+                EffectKind::Random => effects_by_kind.random += 1,
+                EffectKind::Fs => effects_by_kind.fs += 1,
+                EffectKind::Network => effects_by_kind.network += 1,
+                EffectKind::Db => effects_by_kind.db += 1,
+                EffectKind::Exec => effects_by_kind.exec += 1,
+                EffectKind::GlobalState => effects_by_kind.global_state += 1,
+            }
+        }
+
+        let example_chain = reconstruct_chain(idx, nodes, &parent);
+        let mut tainted_sample: Vec<String> = pure_tainted
+            .iter()
+            .take(5)
+            .map(|&u| format!("{}::{}", nodes[u].file, nodes[u].name))
+            .collect();
+        tainted_sample.sort();
+
+        // Smooth, non-saturated score combining depth, blast radius, core boundary, and effect weight
+        let max_eff_w = effect_kinds
+            .iter()
+            .map(|k| k.severity_weight())
+            .fold(1.0_f64, f64::max);
+        let depth_term = (1.0 + d as f64).ln() / ((1.0 + d as f64).ln() + (1.0 + 3.0_f64).ln());
+        let blast_term =
+            (1.0 + tainted_callers as f64).ln() / ((1.0 + tainted_callers as f64).ln() + (1.0 + 5.0_f64).ln());
+        let core_bonus = if is_core_violation { 0.35 } else { 0.0 };
+        let risk = (0.55 * depth_term + 0.45 * blast_term + core_bonus) * max_eff_w;
+        let score = ((100.0 * (risk / (risk + 0.30))) * 10.0).round() / 10.0;
+
+        let kind_list = effect_kinds
+            .iter()
+            .map(|k| k.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let primary_kind = effect_kinds[0];
+        let reason = if is_core_violation {
+            format!(
+                "Core boundary violation: `{}` accesses {} directly inside a functional-core module (depth {}, taints {} pure caller(s)).",
+                node.name, kind_list, d, tainted_callers
+            )
+        } else {
+            format!(
+                "Buried {} effect at call depth {} inside `{}` — taints {} otherwise-pure caller(s) up the chain.",
+                kind_list, d, node.name, tainted_callers
+            )
+        };
+
+        leaks.push(DeepLeak {
+            id: node.id.clone(),
+            file: node.file.clone(),
+            language: node.language.clone(),
+            function: node.name.clone(),
+            start_line: node.start_line,
+            end_line: node.end_line,
+            role: node.role,
+            depth: d,
+            tainted_callers,
+            tainted_sample,
+            example_chain,
+            effect_kinds,
+            effects: node.direct_effects.clone(),
+            score,
+            reason,
+            injection_hint: primary_kind.injection_hint().to_string(),
+        });
+    }
+
+    leaks.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.tainted_callers.cmp(&a.tainted_callers))
+            .then_with(|| b.depth.cmp(&a.depth))
+            .then_with(|| a.file.cmp(&b.file))
+    });
+
+    let non_shell_total = nodes.iter().filter(|n| n.role != LayerRole::Shell).count();
+    let non_shell_pure = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| n.role != LayerRole::Shell && !is_tainted[*i])
+        .count();
+    let core_purity_pct = if non_shell_total > 0 {
+        ((non_shell_pure as f64 / non_shell_total as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
+
+    let pure_functions = is_tainted.iter().filter(|&&t| !t).count();
+    let transitively_tainted_functions = is_tainted
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| **t && nodes[*i].direct_effects.is_empty())
+        .count();
+
+    GraphAnalysis {
+        summary: ScanSummary {
+            total_files,
+            total_functions: n,
+            pure_functions,
+            direct_impure_functions,
+            transitively_tainted_functions,
+            core_purity_pct,
+            deep_leaks: leaks.len(),
+            core_violations,
+            effects_by_kind,
+        },
+        leaks,
+    }
+}
+
+fn reconstruct_chain(target: usize, nodes: &[FnNode], parent: &[Option<usize>]) -> Vec<String> {
+    let mut rev = vec![target];
+    let mut cur = target;
+    let mut guard = 0;
+    while let Some(p) = parent[cur] {
+        if guard > 16 || rev.contains(&p) {
+            break;
+        }
+        rev.push(p);
+        cur = p;
+        guard += 1;
+    }
+    rev.reverse();
+    rev.into_iter()
+        .map(|i| format!("{}:{}", nodes[i].name, nodes[i].start_line))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze::extract_file_functions;
+
+    #[test]
+    fn test_buried_clock_taints_pure_call_chain() {
+        let shell_py = r#"
+def handle_checkout(order):
+    return compute_total(order)
+"#;
+        let core_py = r#"
+def compute_total(order):
+    return apply_discount(order)
+
+def apply_discount(order):
+    return check_promo_expiry(order)
+
+def check_promo_expiry(order):
+    now = datetime.now()
+    return order.expires_at > now
+"#;
+        let mut nodes = extract_file_functions("app/controllers/checkout.py", shell_py, LayerRole::Shell);
+        nodes.extend(extract_file_functions("app/domain/pricing.py", core_py, LayerRole::Core));
+        let res = analyze_call_graph(&nodes, 2, 2);
+
+        assert_eq!(res.leaks.len(), 1);
+        let leak = &res.leaks[0];
+        assert_eq!(leak.function, "check_promo_expiry");
+        assert_eq!(leak.depth, 3);
+        assert_eq!(leak.tainted_callers, 3);
+        assert_eq!(leak.effect_kinds, vec![EffectKind::Clock]);
+        assert_eq!(leak.example_chain.len(), 4);
+    }
+
+    #[test]
+    fn test_shell_io_at_depth_zero_is_not_flagged() {
+        let main_go = r#"
+package main
+func main() {
+    v := os.Getenv("API_KEY")
+    _ = v
+}
+"#;
+        let nodes = extract_file_functions("cmd/app/main.go", main_go, LayerRole::Shell);
+        let res = analyze_call_graph(&nodes, 1, 2);
+        assert!(res.leaks.is_empty(), "shell I/O at depth 0 should not be flagged");
+    }
+}

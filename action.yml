@@ -1,0 +1,91 @@
+name: "deep-state — Functional Core / Imperative Shell Analyzer"
+description: "Detect external state and side effects (env, clock, DB, FS, network, exec) buried deep inside pure call chains."
+branding:
+  icon: "layers"
+  color: "purple"
+
+inputs:
+  path:
+    description: "Repository path to scan"
+    required: false
+    default: "."
+  min-depth:
+    description: "Minimum call depth from shell boundary to flag"
+    required: false
+    default: "2"
+  html-file:
+    description: "Optional path to write offline HTML dashboard"
+    required: false
+    default: "deep-state-report.html"
+  json-file:
+    description: "Optional path to write canonical JSON report"
+    required: false
+    default: "deep-state-report.json"
+  fail-on-core-violations:
+    description: "Fail if any core_paths violation is detected"
+    required: false
+    default: "false"
+  issue:
+    description: "Create or update a pinned GitHub Issue via gh CLI"
+    required: false
+    default: "false"
+  issue-title:
+    description: "Title for the pinned Deep State issue"
+    required: false
+    default: "🕵️ Deep State Report"
+  token:
+    description: "GitHub token for issue updates"
+    required: false
+    default: "${{ github.token }}"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build deep-state
+      shell: bash
+      run: |
+        set -euo pipefail
+        BIN_DIR="${RUNNER_TEMP}/deep-state-bin"
+        mkdir -p "${BIN_DIR}"
+        cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml"
+        cp "${{ github.action_path }}/target/release/deep-state" "${BIN_DIR}/deep-state"
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run deep-state
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        ARGS=(--path "${{ inputs.path }}" scan --min-depth "${{ inputs.min-depth }}" --format md --output "${RUNNER_TEMP}/deep-state.md")
+        if [ -n "${{ inputs.html-file }}" ]; then
+          ARGS+=(--html "${{ inputs.html-file }}")
+        fi
+        if [ -n "${{ inputs.json-file }}" ]; then
+          ARGS+=(--json "${{ inputs.json-file }}")
+        fi
+        if [ "${{ inputs.fail-on-core-violations }}" = "true" ]; then
+          ARGS+=(--fail-on-core-violations)
+        fi
+
+        set +e
+        deep-state "${ARGS[@]}"
+        EXIT_CODE=$?
+        set -e
+
+        cat "${RUNNER_TEMP}/deep-state.md"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${RUNNER_TEMP}/deep-state.md" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        if [ "${{ inputs.issue }}" = "true" ]; then
+          EXISTING="$(gh issue list --state open --limit 100 --json number,body \
+            --jq '.[] | select(.body | contains("<!-- deep-state-report -->")) | .number' | head -n1 || true)"
+          if [ -n "${EXISTING}" ]; then
+            gh issue edit "${EXISTING}" --title "${{ inputs.issue-title }}" --body-file "${RUNNER_TEMP}/deep-state.md"
+          else
+            gh issue create --title "${{ inputs.issue-title }}" --body-file "${RUNNER_TEMP}/deep-state.md"
+          fi
+        fi
+
+        exit "${EXIT_CODE}"

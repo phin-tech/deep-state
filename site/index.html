@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>deep-state — Functional Core, Imperative Shell Analyzer</title>
+<style>
+  :root {
+    --bg: #f8fafc; --surface: #ffffff; --surface-subtle: #f1f5f9;
+    --border: #e2e8f0; --border-strong: #cbd5e1;
+    --ink: #0f172a; --ink-muted: #475569; --ink-faint: #64748b;
+    --crimson: #dc2626; --crimson-bg: #fef2f2;
+    --orange: #ea580c; --orange-bg: #fff7ed;
+    --green: #15803d; --green-bg: #f0fdf4;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 15px; line-height: 1.6; }
+  a { color: var(--ink); text-decoration: none; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 36px 24px 72px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 22px; border-bottom: 1px solid var(--border); margin-bottom: 28px; }
+  .brand { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+  .nav { display: flex; flex-wrap: wrap; gap: 10px; }
+  .btn { display: inline-block; padding: 7px 13px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 600; }
+  .btn:hover { background: var(--surface-subtle); }
+  .btn-primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .hero h1 { margin: 0 0 10px; font-size: 32px; line-height: 1.2; letter-spacing: -0.03em; max-width: 740px; }
+  .hero p { margin: 0 0 24px; color: var(--ink-muted); max-width: 740px; font-size: 16px; }
+  .section-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-faint); font-weight: 700; margin: 32px 0 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 18px; display: flex; flex-direction: column; justify-content: space-between; }
+  .card h2 { margin: 0 0 6px; font-size: 16px; font-weight: 700; }
+  .card p { margin: 0 0 14px; font-size: 13.5px; color: var(--ink-muted); }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .tag { padding: 2px 7px; border-radius: 4px; font-family: var(--mono); font-size: 11px; font-weight: 600; background: var(--surface-subtle); color: var(--ink-muted); border: 1px solid var(--border); }
+  .tag-red { background: var(--crimson-bg); color: var(--crimson); border-color: #fecaca; }
+  .tag-orange { background: var(--orange-bg); color: var(--orange); border-color: #fed7aa; }
+  .tag-green { background: var(--green-bg); color: var(--green); border-color: #bbf7d0; }
+  pre { margin: 0; padding: 14px 16px; border-radius: 8px; background: #0f172a; color: #e2e8f0; font-family: var(--mono); font-size: 12.5px; overflow-x: auto; line-height: 1.55; }
+  footer { margin-top: 48px; padding-top: 18px; border-top: 1px solid var(--border); font-size: 12.5px; color: var(--ink-faint); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">🕵️ deep-state</div>
+    <nav class="nav">
+      <a class="btn" href="https://docs.phin.tech/hot-potato/">🥔 Hot Potato</a>
+      <a class="btn" href="https://docs.phin.tech/eww-gross/">🤢 eww-gross</a>
+      <a class="btn" href="https://github.com/phin-tech/deep-state">GitHub</a>
+      <a class="btn btn-primary" href="samples/alexandria-deep-state.html">Open Live Demo &rarr;</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <h1>Push external state back to the shell.</h1>
+    <p><code>deep-state</code> builds a polyglot <code>tree-sitter</code> call graph to find where <code>env</code>, <code>clock</code>, <code>db</code>, <code>fs</code>, <code>network</code>, <code>exec</code>, and global state are buried deep inside pure domain logic — showing the exact call chain, blast radius, and parameter to inject.</p>
+  </section>
+
+  <div class="section-title">Live Interactive Sample Reports</div>
+  <section class="grid">
+    <div class="card">
+      <div>
+        <div class="tags">
+          <span class="tag tag-red">Elixir + TS + Go</span>
+          <span class="tag tag-orange">Call-Chain X-Ray</span>
+        </div>
+        <h2>Alexandria — Deep State Report</h2>
+        <p>Live architectural purity audit of <code>phin-tech/alexandria</code> highlighting buried clocks, DB calls, env reads, and browser storage inside helpers.</p>
+      </div>
+      <a class="btn btn-primary" href="samples/alexandria-deep-state.html">Inspect Report &rarr;</a>
+    </div>
+
+    <div class="card">
+      <div>
+        <div class="tags">
+          <span class="tag tag-green">Rust</span>
+          <span class="tag">Self-Scan</span>
+        </div>
+        <h2>deep-state — Self-Scan Report</h2>
+        <p>Live report of <code>deep-state</code> checking its own Functional Core / Imperative Shell separation, refreshed on push.</p>
+      </div>
+      <a class="btn" href="samples/deep-state-self.html">Inspect Report &rarr;</a>
+    </div>
+
+    <div class="card">
+      <div>
+        <div class="tags">
+          <span class="tag">Companion Suite</span>
+          <span class="tag">Phin Tech</span>
+        </div>
+        <h2>Hot Potato &amp; eww-gross</h2>
+        <p>Pair <code>deep-state</code> with temporal hotspot tracking (<code>hot-potato</code>) and static code/test hygiene (<code>eww-gross</code>).</p>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <a class="btn" href="https://docs.phin.tech/hot-potato/">🥔 Hot Potato &rarr;</a>
+        <a class="btn" href="https://docs.phin.tech/eww-gross/">🤢 eww-gross &rarr;</a>
+      </div>
+    </div>
+  </section>
+
+  <div class="section-title">Quickstart</div>
+  <pre># Install the Rust CLI
+cargo install --git https://github.com/phin-tech/deep-state
+
+# Generate offline interactive HTML + JSON report
+deep-state scan --html deep-state-report.html --json deep-state-report.json
+
+# Install the coding-agent skill
+npx skills add phin-tech/deep-state</pre>
+
+  <footer>
+    <span>Apache-2.0 License &middot; Phin Tech</span>
+    <span><a href="https://docs.phin.tech/hot-potato/" style="text-decoration:underline;">hot-potato</a> &middot; <a href="https://docs.phin.tech/eww-gross/" style="text-decoration:underline;">eww-gross</a> &middot; <a href="https://github.com/phin-tech/deep-state" style="text-decoration:underline;">GitHub</a></span>
+  </footer>
+</div>
+</body>
+</html>

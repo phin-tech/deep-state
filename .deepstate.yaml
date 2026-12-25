@@ -1,0 +1,51 @@
+# deep-state configuration (Functional Core, Imperative Shell analyzer)
+# All fields are optional; defaults work out of the box.
+
+min_depth: 2          # Flag buried effects at call depth >= 2 (or depth >= 1 inside core_paths)
+include_tests: false
+top: 25
+
+# Imperative Shell paths: direct I/O, clock, env, DB, and network calls are expected at depth 0 here.
+shell_paths:
+  - "**/main.*"
+  - "**/cmd/**"
+  - "**/cli/**"
+  - "**/controllers/**"
+  - "**/handlers/**"
+  - "**/live/**"
+  - "**/routes/**"
+  - "**/router.*"
+  - "**/server.*"
+  - "**/api/**"
+  - "**/workers/**"
+  - "**/adapters/**"
+  - "**/mcp*/**"
+
+# Functional Core paths: ANY direct external state or I/O here is flagged immediately (even at depth 0/1).
+core_paths:
+  - "**/core/**"
+  - "**/domain/**"
+  - "**/models/**"
+  - "**/model.*"
+  - "**/score.*"
+  - "**/calc*/**"
+  - "**/pricing/**"
+  - "**/billing/**"
+  - "**/rules/**"
+  - "**/policy/**"
+  - "**/parser/**"
+  - "**/codec.*"
+  - "**/validator.*"
+  - "**/sanitize.*"
+
+exclude:
+  - "**/vendor/**"
+  - "**/node_modules/**"
+  - "**/dist/**"
+  - "**/build/**"
+  - "**/_build/**"
+  - "**/deps/**"
+  - "**/target/**"
+  - "**/*.d.ts"
+  - "**/*.min.js"
+  - "**/*.pb.go"
